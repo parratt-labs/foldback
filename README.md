@@ -1,4 +1,4 @@
-![A long chat that no longer fits goes through foldback, with no AI call, and comes out as a short summary card plus the latest messages. It takes 0.1 seconds, where an AI summary takes 2.5 minutes, and gives up to 30% more right answers.](https://raw.githubusercontent.com/kyleparratt-98/foldback/main/docs/foldback.png)
+![A long AI chat that has run out of room goes through foldback, with no AI call. The lines that matter are picked out and it comes out as a short chat that fits again, with the latest messages kept. It compacts in 0.1 seconds, where an AI summary takes 153 seconds, and gives up to 30% more right answers.](https://raw.githubusercontent.com/kyleparratt-98/foldback/main/docs/hero.png)
 
 # foldback
 
