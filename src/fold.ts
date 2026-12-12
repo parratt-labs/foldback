@@ -17,14 +17,16 @@ import { compact } from './compact.js';
 import { rebrief, stripBrief } from './brief.js';
 import { defaultHumanText, detectFormat, isObj, normalize } from './normalize.js';
 import { MARK } from './render.js';
-import { estimateTokens } from './tokens.js';
+import { estimateFoldTokens, estimateTokens } from './tokens.js';
 import type { Archive, CompactOptions, Format, Role } from './types.js';
 
 export interface FoldOptions
   extends Pick<
     CompactOptions,
-    'tailShare' | 'countTokens' | 'humanText' | 'stateTools' | 'tailBlockChars' | 'recallToolName' | 'weights' | 'lineWeights'
+    'tailShare' | 'humanText' | 'stateTools' | 'tailBlockChars' | 'recallToolName' | 'weights' | 'lineWeights'
   > {
+  /** Your model's tokenizer. Default: characters / 3, on the safe side for code and JSON. */
+  countTokens?: (text: string) => number;
   /** The model's context window, in tokens. Default 128,000. */
   window?: number;
   /** Fold once the messages pass this many tokens. Default 70% of `window`. */
@@ -104,9 +106,10 @@ function metaOf(m: unknown, format: Format, count: (text: string) => number, cac
     if (b.kind === 'media') media++;
     else if (b.kind === 'result') result = true;
     else if (b.kind === 'text') texts.push(b.text);
-    if (count !== estimateTokens && b.text.length > 0) all.push(b.text);
+    if (count !== estimateTokens && count !== estimateFoldTokens && b.text.length > 0) all.push(b.text);
   }
-  const body = count === estimateTokens ? Math.ceil(chars / 4) : count(all.join('\n'));
+  const body =
+    count === estimateFoldTokens ? Math.ceil(chars / 3) : count === estimateTokens ? Math.ceil(chars / 4) : count(all.join('\n'));
   const meta: Meta = {
     role: nm.role,
     tokens: body + media * MEDIA_TOKENS + OVERHEAD,
@@ -140,7 +143,7 @@ function withBrief(m: unknown, brief: string, format: Format): unknown {
 export function fold(history: readonly unknown[], options: FoldOptions = {}): FoldResult {
   if (!Array.isArray(history)) throw new TypeError('foldback: fold() takes an array of messages');
   const format: Format = options.format !== undefined && options.format !== 'auto' ? options.format : detectFormat(history);
-  const count = options.countTokens ?? estimateTokens;
+  const count = options.countTokens ?? estimateFoldTokens;
   const window = Math.max(1000, Math.floor(options.window ?? 128_000));
   const budget = Math.max(64, Math.floor(options.budget ?? window * 0.4));
   const trigger = Math.max(Math.floor(budget * 1.25), Math.floor(options.trigger ?? window * 0.7));
@@ -208,7 +211,7 @@ export function fold(history: readonly unknown[], options: FoldOptions = {}): Fo
       format,
       force: true,
       tailShare: options.tailShare,
-      countTokens: options.countTokens,
+      countTokens: count,
       humanText: options.humanText,
       stateTools: options.stateTools,
       tailBlockChars: options.tailBlockChars,
@@ -274,7 +277,7 @@ export function fold(history: readonly unknown[], options: FoldOptions = {}): Fo
       if (b === undefined || b.said !== history[h]) {
         const text = rebrief(entry.archive, human(stripBrief(meta[h]!.said)), {
           maxTokens: briefTokens,
-          countTokens: options.countTokens,
+          countTokens: count,
           visible: base.slice(0, pos + 1),
           recallToolName: options.recallToolName,
         });

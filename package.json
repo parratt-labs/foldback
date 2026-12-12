@@ -46,7 +46,8 @@
     "bench:live": "npm run build:dev && node .build/bench/fetch-public.js && node .build/bench/head-to-head.js --root bench/data/public --quiet --cases bench/data/cases && node .build/bench/live.js",
     "bench:presence": "npm run build:dev && node --max-old-space-size=6144 .build/bench/presence.js --brief 0.4",
     "bench:fresh": "npm run build:dev && node .build/bench/fetch-public.js --set fresh && node .build/bench/head-to-head.js --root bench/data/fresh --quiet --cases bench/data/fresh-cases && node .build/bench/live.js --root bench/data/fresh --recorded bench/data/fresh-cases --out bench/results/live-fresh.json --arms llm,llm1,foldback,brief",
-    "fit": "npm run build:dev && node --max-old-space-size=8192 .build/bench/fit.js"
+    "fit": "npm run build:dev && node --max-old-space-size=8192 .build/bench/fit.js",
+    "bench:adapters": "npm run build:dev && node --max-old-space-size=8192 .build/bench/live-adapters.js"
   },
   "keywords": [
     "llm",
@@ -94,11 +95,14 @@
     }
   },
   "devDependencies": {
+    "@ai-sdk/openai-compatible": "^3.0.105",
     "@langchain/core": "^1.5.4",
+    "@langchain/openai": "^1.8.8",
     "@openai/agents": "^0.23.2",
     "@types/node": "^18.19.0",
     "ai": "^7.1.5",
     "langchain": "^1.6.11",
+    "openai": "^7.74.0",
     "typescript": "^5.6.0",
     "zod": "^4.6.7"
   }

@@ -70,9 +70,9 @@ const agent = new Agent({ name: 'coder', instructions, tools: [...tools, fb.reca
 const result = await fb.run(agent, input, { session }); // the SDK's run(), with folding
 ```
 
-Nothing changes until the chat fills 70% of the window. Then the older part is folded and the request drops to about 40%. New messages build on that until it fills up again. In between, every request starts exactly like the one before it, so the provider's prompt cache keeps working.
+Nothing changes until the chat fills 70% of the window. Then the older part is folded and the request shrinks to well under half the window. New messages build on that until it fills up again. In between, every request starts exactly like the one before it, so the provider's prompt cache keeps working. foldback counts three characters a token, which is on the safe side for code and English. Pass `countTokens` with your model's tokenizer to be exact, or for other languages.
 
-Tested with AI SDK 5, 6 and 7, LangChain 1, and the OpenAI Agents SDK from 0.10.
+Tested with AI SDK 5, 6 and 7, LangChain 1, and the OpenAI Agents SDK from 0.10. We also ran all three live, with DeepSeek and Grok and a 1M-token window, on public coding sessions joined into one chat of about 1.8 million tokens. Every request came to about a quarter of the window, and later steps were read from the prompt cache. Through all three adapters, DeepSeek opened the folded-away messages with `recall` and quoted the start of the chat exactly.
 
 ### In your own loop
 
@@ -163,6 +163,7 @@ fold(history, {
   budget: 51_200,            // what a fold brings it down to (default 40% of window)
   briefTokens: 600,          // longest brief; 0 leaves it out
   briefPlacement: 'inside',  // or 'before': the brief as a message of its own
+  countTokens: (text) => n,  // your tokenizer (default: characters / 3, safe for code)
   // and the compact() options below, apart from archive and force
 });
 
@@ -185,7 +186,7 @@ compact(history, {
 
 ## Limits
 
-A summary can explain why something was decided. foldback can only keep what was actually said. The brief works from the words of the new message, so a message like "carry on" gets no brief. Exact error messages are where it's weakest. And the test asked questions about the chat: nobody has yet run an agent to the end of a job from a foldback-compacted chat and compared.
+A summary can explain why something was decided. foldback can only keep what was actually said. `recall` only helps if the model calls it: in the live run Grok 4.3 mostly answered from the digest instead, so it missed a detail only `recall` could give. The brief works from the words of the new message, so a message like "carry on" gets no brief. Exact error messages are where it's weakest. And the test asked questions about the chat: nobody has yet run an agent to the end of a job from a foldback-compacted chat and compared.
 
 The full method and every table are in [RESULTS.md](https://github.com/kyleparratt-98/foldback/blob/main/RESULTS.md), including the first version of foldback, which lost.
 

@@ -202,3 +202,12 @@ test('a saved archive comes back the same, bytes included', () => {
   assert.equal(back.format, 'ai-sdk');
   assert.throws(() => loadArchive('{"v":2}'));
 });
+
+test('fold counts three characters a token by default, so code-heavy chats stay inside the real window', () => {
+  const text = 'x'.repeat(30_000);
+  const history = [{ role: 'user', content: text }];
+  const r = fold(history, { window: 1_000_000 });
+  assert.ok(r.tokens >= 10_000 && r.tokens < 10_100, `${r.tokens} tokens for 30,000 characters`);
+  const mine = fold(history, { window: 1_000_000, countTokens: (t) => Math.ceil(t.length / 4) });
+  assert.ok(mine.tokens >= 7_500 && mine.tokens < 7_600, `${mine.tokens} tokens with a counter of your own`);
+});

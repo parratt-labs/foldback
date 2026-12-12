@@ -194,7 +194,9 @@ export function recall(
 }
 
 export const DESCRIPTION =
-  'Read back parts of this conversation that were compacted out of context. Pass `ref` with a ref from the digest (t12 for a whole turn, m340 for a message, m340.2 for one block) to read the original, or pass `query` to search everything that was cut. Use `offset` to continue reading a long block.';
+  'Read back earlier parts of this conversation that were folded out of view. Nothing was deleted: every earlier message, tool call and tool output is kept word for word, and this tool returns it. ' +
+  'Call it whenever you need an exact detail from earlier that you cannot see (file contents, command output, error text, names, numbers), instead of saying it is missing or guessing. ' +
+  'Pass `ref` with a ref from the digest or brief (t12 for a whole turn, m340 for a message, m340.2 for one block) to read the original, or `query` to search everything that was folded away. Use `offset` to continue reading a long block.';
 
 export const SCHEMA = {
   type: 'object',
