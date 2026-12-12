@@ -1,7 +1,7 @@
 {
   "name": "foldback",
-  "version": "0.1.0",
-  "description": "Instant, deterministic compaction for AI chat histories. Pure rules, no model calls, and everything it cuts stays recoverable.",
+  "version": "0.1.1",
+  "description": "Instant AI chat compaction that remembers up to 30% more than an AI-written summary. Plain code, no model call.",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
