@@ -27,6 +27,7 @@
  *   --tail-share X, --tail-block N, --weights JSON, --tune JSON   override one setting
  *   --dump DIR       write each digest next to the LLM's summary, to read side by side
  *   --cases DIR      write each case as JSON (history, the LLM's summary, the messages it kept), for bench/live.ts
+ *   --cases-split    dev | test: with --cases, write only that set's cases (bench/fit.ts is run on dev)
  *
  * Only aggregate numbers are printed or written, with two exceptions: --dump
  * and --cases write conversation text to the folder you name. Nothing is sent anywhere.
@@ -90,6 +91,8 @@ const sweepCases: SweepCase[][] = (SWEEP ?? []).map(() => []);
 const DUMP = arg('dump');
 /** --cases DIR: write each case (history, the LLM's summary, the messages it kept) as JSON, for bench/live.ts. */
 const CASES = arg('cases');
+/** --cases-split dev|test: with --cases, write only the cases of that set, as a full run counts them. */
+const CASES_SPLIT = arg('cases-split');
 const lastCut = new Map<number, number>();
 /** Also report which parts of the history the LLM's summaries drew their words from. */
 const SOURCES = args.includes('--sources');
@@ -583,7 +586,7 @@ function finish(c: OpenCase, chain: Chain): void {
   const llmText = c.summary + '\n' + preservedText;
   const budget = Math.ceil(c.summary.length / 4) + Math.ceil(preservedText.length / 4);
 
-  if (CASES !== undefined) {
+  if (CASES !== undefined && (CASES_SPLIT === undefined || chain.split === CASES_SPLIT)) {
     mkdirSync(CASES, { recursive: true });
     // a file that branches off an earlier point of the conversation has no earlier cut of its own
     const before = lastCut.get(chain.id) ?? 0;
@@ -596,6 +599,8 @@ function finish(c: OpenCase, chain: Chain): void {
         kept: preserved.map((r) => r.message),
         // where the part this compaction itself had to compress begins
         segmentStart: fromClaudeCode(chain.records.slice(0, prev)).length,
+        // what the session did straight after the compaction
+        after: fromClaudeCode(chain.records.slice(c.historyCount, c.historyCount + 120)).slice(0, 40),
         llmMs: c.llmMs,
       }),
     );

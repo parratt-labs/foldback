@@ -1,6 +1,7 @@
 import { buildLedger } from './ledger.js';
 import { defaultHumanText, detectFormat, isObj, normalize } from './normalize.js';
-import { DEFAULT_WEIGHTS, MARK, clip, renderDigest } from './render.js';
+import { DEFAULT_WEIGHTS, MARK, clip, prepare, renderDigest } from './render.js';
+import { stripBrief } from './brief.js';
 import { estimateTokens } from './tokens.js';
 import { buildTurns } from './turns.js';
 import type { Archive, CompactOptions, CompactResult, Format, Msg, SectionWeights } from './types.js';
@@ -150,7 +151,7 @@ export function compact(messages: readonly unknown[], options: CompactOptions = 
   const tailShare = Math.min(0.9, Math.max(0, options.tailShare ?? 0.25));
   const count = options.countTokens ?? estimateTokens;
   const baseHuman = options.humanText ?? defaultHumanText;
-  const human = (t: string): string => (t.startsWith(MARK) ? '' : baseHuman(t));
+  const human = (t: string): string => (t.startsWith(MARK) ? '' : baseHuman(stripBrief(t)));
   const weights: SectionWeights = { ...DEFAULT_WEIGHTS, ...options.weights };
   const blockCap = Math.max(200, Math.floor(options.tailBlockChars ?? 2000));
   const recallTool = options.recallToolName === undefined ? 'recall' : options.recallToolName;
@@ -253,12 +254,13 @@ export function compact(messages: readonly unknown[], options: CompactOptions = 
   }
   const tailTokens = (tailParts.length > 0 ? count(tailParts.join('\n')) : 0) + tailMedia * MEDIA_TOKENS;
 
+  const prepared = prepare(turns, ledger, options.lineWeights);
   const floorChars = Math.floor(budgetChars * 0.25);
   let chars = Math.max(floorChars, budgetChars - Math.ceil(tailTokens * cpt));
   let digest = '';
   let digestTokens = 0;
   for (let round = 0; round < 4; round++) {
-    digest = renderDigest({ turns, ledger, chars, weights, covered: n, tail: n - cut, recallTool, carried });
+    digest = renderDigest({ turns, ledger, prepared, chars, weights, covered: n, tail: n - cut, recallTool, carried });
     digestTokens = count(digest);
     const target = Math.max(budget - tailTokens, Math.floor(budget * 0.25));
     if (digestTokens <= target) break;

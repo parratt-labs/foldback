@@ -1,5 +1,7 @@
 export { compact } from './compact.js';
 export { recall, recallTool } from './recall.js';
+export { rebrief } from './brief.js';
+export type { BriefOptions } from './brief.js';
 export { estimateTokens } from './tokens.js';
 export { defaultHumanText, detectFormat } from './normalize.js';
 export { DEFAULT_WEIGHTS } from './render.js';

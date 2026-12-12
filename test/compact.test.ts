@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { compact, estimateTokens, recall, recallTool } from '../src/index.js';
+import { compact, estimateTokens, rebrief, recall, recallTool } from '../src/index.js';
 import { fromClaudeCode, parseClaudeCode } from '../src/claude-code.js';
 import { anthropicChat, openaiChat } from './helpers.js';
 
@@ -264,4 +264,73 @@ test('Claude Code transcripts convert to a message array', () => {
   assert.ok(!JSON.stringify(msgs).includes('subagent chatter'));
   assert.ok(!JSON.stringify(msgs).includes('being continued'));
   assert.deepEqual(fromClaudeCode(lines), msgs);
+});
+
+test('the timeline shows each request with lines of what was done and how it ended', () => {
+  const r = compact(anthropicChat(60), { budget: 6000 });
+  const d = r.digest;
+  const timeline = d.slice(d.indexOf('## Timeline'), d.indexOf('## Files'));
+  assert.match(timeline, /^\[t\d+\] USER: Request \d+: please make handler_\d+/m); // the person's own words open the block
+  assert.match(timeline, /^ {2}= Done with module \d+: handler_\d+ now rejects empty input/m); // the closing reply, word for word
+  assert.match(timeline, /^ {2}> /m); // at least one tool call line
+  // every line under a request carries one of the four marks
+  for (const line of timeline.split('\n').slice(2)) {
+    if (line.length === 0) continue;
+    assert.match(line, /^(\[t\d+\] (USER: |\(no new request\))| {2}[|>~=] | {2}USER: )/, line);
+  }
+});
+
+test('the newest requests are covered more closely than the oldest', () => {
+  const r = compact(anthropicChat(120), { budget: 6000 });
+  const timeline = r.digest.slice(r.digest.indexOf('## Timeline'), r.digest.indexOf('## Files'));
+  const shown = [...timeline.matchAll(/^\[t(\d+)\]/gm)].map((m) => Number(m[1]));
+  assert.ok(shown.length >= 5);
+  const covered = r.stats.turns;
+  const newHalf = shown.filter((n) => n > covered / 2).length;
+  assert.ok(newHalf > shown.length / 2, `only ${newHalf} of ${shown.length} shown requests are from the newer half`);
+});
+
+test('rebrief quotes the archived lines that match a new message, and nothing when none match', () => {
+  const chat = anthropicChat(80);
+  const r = compact(chat, { budget: 4000 });
+  const b = rebrief(r.archive, 'what happened with handler_7 and ValidationError_7 in mod_7.ts?', { visible: r.messages });
+  assert.ok(b.startsWith('<foldback-brief>') && b.endsWith('</foldback-brief>'));
+  assert.match(b, /handler_7\b/);
+  assert.match(b, /\[m\d+\.\d+\]/); // each quoted block names its original
+  assert.ok(estimateTokens(b) <= 600);
+  // the refs it prints resolve
+  for (const m of b.matchAll(/\[(m\d+\.\d+)\]/g)) assert.ok(!recall(r.archive, { ref: m[1]! }).startsWith('There is no'), m[1]);
+  assert.equal(rebrief(r.archive, 'zzqx unrelated wording entirely'), '');
+  assert.equal(rebrief(r.archive, ''), '');
+});
+
+test('rebrief stays inside its size, is the same every time, and skips what is already visible', () => {
+  const chat = anthropicChat(80);
+  const r = compact(chat, { budget: 4000 });
+  const q = 'the test for handler_78 fails on empty input';
+  const small = rebrief(r.archive, q, { maxTokens: 120 });
+  assert.ok(small.length > 0 && estimateTokens(small) <= 120, `${estimateTokens(small)} tokens`);
+  assert.equal(rebrief(r.archive, q, { maxTokens: 120 }), small);
+  // handler_78 is in the last turns, which the compacted messages still hold word for word
+  const seen = rebrief(r.archive, q, { visible: r.messages });
+  const lines = (t: string): string[] => t.split('\n').filter((l) => l.startsWith('  '));
+  const visible = JSON.stringify(r.messages);
+  for (const l of lines(seen)) assert.ok(!visible.includes(JSON.stringify(l.trim()).slice(1, 60)), `repeats a visible line: ${l}`);
+});
+
+test('a brief placed in front of an earlier message is not read as the person\'s words', () => {
+  const chat = anthropicChat(30, false);
+  const first = compact(chat, { budget: 3000 });
+  const b = rebrief(first.archive, 'handler_3 and mod_3.ts again please');
+  assert.ok(b.length > 0);
+  const next = [...chat, { role: 'user', content: `${b}\n\nRequest 31: look at handler_3 again.` }, { role: 'assistant', content: 'Looked at handler_3: nothing to change.' }];
+  for (let i = 32; i <= 60; i++) {
+    next.push({ role: 'user', content: `Request ${i}: status of module ${i}?` }, { role: 'assistant', content: `Module ${i} is fine, nothing to do.` });
+  }
+  const r = compact(next, { budget: 3000 });
+  assert.ok(!r.digest.includes('<foldback-brief>'));
+  assert.ok(!r.digest.includes('Lines from earlier in this conversation'));
+  // and a later brief does not quote the earlier brief back
+  const again = rebrief(r.archive, 'handler_3 and mod_3.ts again please');
+  assert.ok(!again.slice('<foldback-brief>'.length).includes('<foldback-brief>'));
 });

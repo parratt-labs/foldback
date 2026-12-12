@@ -1,18 +1,21 @@
-import { basename } from './anchors.js';
-import { errorLine, inputCommand, inputPaths, opOf, recency } from './ledger.js';
+import { recency } from './ledger.js';
 import type { CommandEntry, DirEntry, ErrorEntry, FileEntry, Ledger, StateEntry, WebEntry } from './ledger.js';
-import type { CallInfo, Note, Turn } from './turns.js';
+import { buildLines, oneLine, shortTool, stripCd } from './lines.js';
+import type { Base, Lines } from './lines.js';
+import { fill, worth } from './select.js';
+import type { Turn } from './turns.js';
 import type { SectionWeights } from './types.js';
+import { LINE_WEIGHTS } from './weights.js';
+import type { LineWeights } from './weights.js';
 
 export const DEFAULT_WEIGHTS: SectionWeights = {
-  requests: 0.28,
-  work: 0.14,
-  files: 0.27,
-  commands: 0.04,
-  web: 0.05,
+  timeline: 0.74,
+  files: 0.1,
+  commands: 0.02,
+  web: 0.02,
   errors: 0.03,
   state: 0.05,
-  terms: 0.14,
+  names: 0.04,
 };
 
 /**
@@ -20,20 +23,6 @@ export const DEFAULT_WEIGHTS: SectionWeights = {
  * recorded conversations (see bench/); the benchmark can override them.
  */
 export const TUNE = {
-  /** Turns after which a request, or a reply, gets half the room of the newest one. */
-  askHalfLife: 10,
-  answerHalfLife: 3,
-  /** Shortest a clipped request, or reply, may be. Below this the reader learns nothing, so the turn is left out instead. */
-  askFloor: 100,
-  answerFloor: 160,
-  /** Share of a clipped request, or reply, taken from its opening; the rest comes from its end. */
-  askHead: 0.55,
-  answerHead: 0.5,
-  /** Share of the timeline's text room spent on the step-by-step log of the most recent tool calls and notes. */
-  stepShare: 0.2,
-  /** Longest note and longest tool call line in that log. */
-  noteCap: 240,
-  callCap: 150,
   /** File ranking: how fast a tool touch and a mention in prose fade, and what each is worth. */
   touchHalfLife: 1.5,
   saidHalfLife: 8,
@@ -146,290 +135,6 @@ export function lead(text: string, max: number, headShare = 0.7): string {
   return `${kept} …(+${text.length - kept.length} chars)`;
 }
 
-const joinNotes = (notes: readonly Note[], sep: string): string =>
-  squeeze(notes.map((n) => n.text).join(sep));
-
-/** `mcp__server__do_thing` reads better as `do_thing`. */
-function shortTool(name: string): string {
-  const i = name.lastIndexOf('__');
-  return i !== -1 && i + 2 < name.length ? name.slice(i + 2) : name;
-}
-
-function callLine(turn: Turn): string {
-  if (turn.calls.length === 0) return '';
-  const counts = new Map<string, number>();
-  let failed = 0;
-  for (const c of turn.calls) {
-    const k = shortTool(c.name);
-    counts.set(k, (counts.get(k) ?? 0) + 1);
-    if (c.error) failed++;
-  }
-  const parts = [...counts.entries()].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1));
-  const shown = parts.slice(0, 4).map(([k, v]) => (v > 1 ? `${k}×${v}` : k));
-  const rest = parts.length - shown.length;
-  let line = `did: ${turn.calls.length} call${turn.calls.length === 1 ? '' : 's'} · ${shown.join(' ')}`;
-  if (rest > 0) line += ` +${rest} more tool${rest === 1 ? '' : 's'}`;
-  if (failed > 0) line += ` · ${failed} failed`;
-  const changed: string[] = [];
-  for (const c of turn.calls) {
-    const op = opOf(c.name, c.input);
-    if (op !== 'edit' && op !== 'write') continue;
-    for (const p of inputPaths(c.input)) {
-      const b = basename(p);
-      if (changed.indexOf(b) === -1) changed.push(b);
-    }
-  }
-  if (changed.length > 0) {
-    line += ` · changed ${changed.slice(0, 3).join(', ')}${changed.length > 3 ? ` +${changed.length - 3}` : ''}`;
-  }
-  return line;
-}
-
-interface Row {
-  turn: Turn;
-  ask: string;
-  answer: string;
-  did: string;
-  /** Lines of the step log shown for this turn, oldest first, and how many earlier steps were left out. */
-  steps: string[];
-  stepsCut: number;
-}
-
-function oneLine(text: string, max: number): string {
-  const nl = text.indexOf('\n');
-  const first = (nl === -1 ? text : text.slice(0, nl)).replace(/\s+/g, ' ').trim();
-  const more = nl !== -1 && text.slice(nl).trim().length > 0;
-  if (first.length > max) return first.slice(0, max - 1) + '…';
-  return more ? first + ' …' : first;
-}
-
-/** Where paths and commands are shown relative to: the root of the files, and the folder most commands ran from. */
-export interface Base {
-  root: string;
-  cwd: string;
-}
-
-/**
- * Drop a leading `cd <folder> &&` when the digest already names that folder
- * (the file root, or the folder most commands ran from). A folder under the
- * root is shown relative.
- */
-function stripCd(cmd: string, base: Base): string {
-  if (base.root.length === 0 && base.cwd.length === 0) return cmd;
-  const m = /^\s*cd\s+(?:"([^"]*)"|'([^']*)'|(\S+))\s*(?:&&|;)\s*/.exec(cmd);
-  if (m === null) return cmd;
-  const dir = m[1] ?? m[2] ?? m[3] ?? '';
-  const d = dir.endsWith('/') ? dir : dir + '/';
-  if (d === base.root || (base.cwd.length > 0 && d === base.cwd + '/')) return cmd.slice(m[0].length);
-  if (base.root.length > 0 && d.startsWith(base.root)) return `cd ${d.slice(base.root.length, -1)} && ${cmd.slice(m[0].length)}`;
-  return cmd;
-}
-
-const relTo = (path: string, root: string): string =>
-  root.length > 0 && path.startsWith(root) && path.length > root.length ? path.slice(root.length) : path;
-
-const WRITTEN_KEY =
-  /^(?:new_string|new_str|old_string|old_str|content|contents|file_text|insert_text|new_content|new_source|patch|diff|code|body|replacement)$/i;
-
-/** The short string arguments of a tool call that are not file paths or text being written. */
-function argGist(input: unknown, skip: readonly string[], max: number): string {
-  const parts: string[] = [];
-  const walk = (v: unknown, depth: number): void => {
-    if (typeof v !== 'object' || v === null) return;
-    if (Array.isArray(v)) {
-      for (const x of v) {
-        if (typeof x === 'string') add(x);
-        else if (depth < 2) walk(x, depth + 1);
-      }
-      return;
-    }
-    const o = v as Record<string, unknown>;
-    for (const k of Object.keys(o)) {
-      const x = o[k];
-      if (typeof x === 'string') {
-        if (!WRITTEN_KEY.test(k)) add(x);
-      } else if (depth < 2) walk(x, depth + 1);
-    }
-  };
-  const add = (x: string): void => {
-    if (x.length === 0 || skip.indexOf(x) !== -1) return;
-    parts.push(oneLine(x, 90));
-  };
-  if (typeof input === 'string') add(input);
-  else walk(input, 0);
-  const text = parts.join(' · ');
-  return text.length > max ? text.slice(0, max - 1) + '…' : text;
-}
-
-/** One tool call as one line: what was run or touched, and how it failed if it did. */
-function callGist(c: CallInfo, base: Base): string {
-  const name = shortTool(c.name);
-  const cmd = inputCommand(c.name, c.input);
-  let s: string;
-  if (cmd !== undefined) s = `$ ${oneLine(stripCd(cmd, base), TUNE.callCap)}`;
-  else {
-    const named = inputPaths(c.input);
-    const shown = named.slice(0, 2).map((p) => relTo(p, base.root));
-    const rest = argGist(c.input, named, Math.max(0, TUNE.callCap - shown.join(', ').length - name.length - 4));
-    s = name;
-    if (shown.length > 0) s += ` ${shown.join(', ')}${named.length > 2 ? ` +${named.length - 2}` : ''}`;
-    if (rest.length > 0) s += shown.length > 0 ? ` · ${rest}` : ` ${rest}`;
-  }
-  if (c.error) s += ` ✗ ${oneLine(errorLine(c.rText), 110)}`;
-  // The ref of the result, so the output of any listed call is one recall away.
-  s += c.rMsg === -1 ? ' (no result yet)' : ` [m${c.rMsg}.${c.rBlock}]`;
-  return s;
-}
-
-/** A turn's notes and tool calls in the order they happened, one line each. */
-function stepsOf(turn: Turn, base: Base, withAnswer: boolean): string[] {
-  const items: { msg: number; block: number; text: string }[] = [];
-  for (const n of withAnswer ? [...turn.notes, ...turn.answer] : turn.notes) {
-    const t = squeeze(n.text).replace(/\s*\n\s*/g, ' ');
-    if (t.length > 0) items.push({ msg: n.msg, block: n.block, text: `~ ${lead(t, TUNE.noteCap, 0.6)}` });
-  }
-  for (const c of turn.calls) items.push({ msg: c.msg, block: c.block, text: `> ${callGist(c, base)}` });
-  items.sort((x, y) => x.msg - y.msg || x.block - y.block);
-  return items.map((i) => i.text);
-}
-
-/**
- * The conversation as one entry per turn: what was asked, what was done, what
- * was answered. The most recent turns also list their tool calls and working
- * notes step by step, because that is where the work in progress lives.
- */
-export function renderTimeline(
-  turns: readonly Turn[],
-  quota: number,
-  w: SectionWeights,
-  base: Base = { root: '', cwd: '' },
-): string {
-  if (turns.length === 0 || quota < 40) return '';
-  const last = turns[turns.length - 1]!.n;
-  // The newest turn may still be going: its last note is then a step, not a closing reply.
-  const open = (turn: Turn): boolean => turn.unfinished && turn.n === last;
-  let rows: Row[] = turns.map((turn) => ({
-    turn,
-    ask: turn.asks.length > 0 ? joinNotes(turn.asks, '\n(typed later, mid-task) ') : '',
-    answer: open(turn) ? '' : joinNotes(turn.answer, '\n'),
-    did: callLine(turn),
-    steps: [],
-    stepsCut: 0,
-  }));
-
-  const title = '## Timeline\nOne entry per turn. In the latest turns, lines starting with > are tool calls (✗ failed, the ref is the result) and ~ are working notes.\n';
-  const stub = (r: Row): number =>
-    8 + digits(r.turn.n) + (r.ask.length > 0 ? 6 : 16) + (r.did.length > 0 ? r.did.length + 1 : 0) + (r.answer.length > 0 ? 12 : 0);
-  const room = quota - title.length;
-  const share = w.requests + w.work > 0 ? w.requests / (w.requests + w.work) : 0.5;
-  let stubs = 0;
-  for (const r of rows) stubs += stub(r);
-  // A request cut to a few words tells the reader nothing. So a turn is listed
-  // only while every listed request can keep a readable length; when there are
-  // too many turns for that, the oldest ones after the first go, and say so.
-  let askFloors = 0;
-  for (const r of rows) askFloors += Math.min(r.ask.length, TUNE.askFloor);
-  const tooMany = (): boolean =>
-    stubs > room * 0.4 || askFloors > (room - stubs) * (1 - TUNE.stepShare) * share;
-  let omitted = '';
-  if (tooMany()) {
-    // 1. oldest turns lose their "did" line
-    for (let i = 0; i < rows.length && tooMany(); i++) {
-      const r = rows[i]!;
-      if (r.did.length > 0) {
-        stubs -= r.did.length + 1;
-        r.did = '';
-      }
-    }
-    // 2. then the oldest turns after the first are dropped whole
-    if (tooMany() && rows.length > 2) {
-      let drop = 0;
-      while (tooMany() && 1 + drop < rows.length - 1) {
-        const r = rows[1 + drop]!;
-        stubs -= stub(r);
-        askFloors -= Math.min(r.ask.length, TUNE.askFloor);
-        drop++;
-      }
-      if (drop > 0) {
-        const first = rows[1]!.turn.n;
-        const lastDropped = rows[drop]!.turn.n;
-        omitted = `[t${first}${lastDropped !== first ? `-t${lastDropped}` : ''}] ${drop} turn${drop === 1 ? '' : 's'} not listed here\n`;
-        rows = [rows[0]!, ...rows.slice(1 + drop)];
-        stubs += omitted.length;
-      }
-    }
-  }
-
-  let textRoom = Math.max(0, room - stubs);
-
-  // The step log: walk back from the newest step until its room is used. It
-  // gets its share, or more when the requests and replies need less than theirs.
-  let prose = 0;
-  for (const r of rows) prose += r.ask.length + r.answer.length;
-  let stepRoom = Math.max(Math.floor(textRoom * TUNE.stepShare), textRoom - prose);
-  let stepsUsed = 0;
-  for (let i = rows.length - 1; i >= 0 && stepRoom > 60; i--) {
-    const r = rows[i]!;
-    const all = stepsOf(r.turn, base, open(r.turn));
-    if (all.length === 0) continue;
-    let k = all.length;
-    let cost = 0;
-    while (k > 0 && cost + all[k - 1]!.length + 1 <= stepRoom) {
-      cost += all[k - 1]!.length + 1;
-      k--;
-    }
-    r.steps = all.slice(k);
-    r.stepsCut = k;
-    if (k > 0 && r.steps.length > 0) cost += 40;
-    stepRoom -= cost;
-    stepsUsed += cost;
-    if (k > 0) break;
-  }
-  textRoom = Math.max(0, textRoom - stepsUsed);
-
-  const sum = (xs: readonly number[]): number => xs.reduce((x, y) => x + y, 0);
-  const askLens = rows.map((r) => r.ask.length);
-  const askW = rows.map((r, i) => Math.max(recency(r.turn.n, last, TUNE.askHalfLife), i === 0 ? 0.7 : 0));
-  const ansW = rows.map((r) => recency(r.turn.n, last, TUNE.answerHalfLife));
-
-  let askQuota = Math.floor(textRoom * share);
-  let askCaps = shareOut(askLens, askW, askQuota, TUNE.askFloor);
-  const ansQuota = textRoom - sum(askCaps);
-  // Replies are shown for the newest turns only, as many as can keep a readable length.
-  const ansLens = rows.map(() => 0);
-  let ansFloors = 0;
-  for (let i = rows.length - 1; i >= 0; i--) {
-    const len = rows[i]!.answer.length;
-    if (len === 0) continue;
-    const floor = Math.min(len, TUNE.answerFloor);
-    if (ansFloors + floor > ansQuota && ansFloors > 0) break;
-    ansFloors += floor;
-    ansLens[i] = len;
-  }
-  const ansCaps = shareOut(ansLens, ansW, ansQuota, TUNE.answerFloor);
-  const spare = ansQuota - sum(ansCaps);
-  if (spare > 0 && sum(askCaps) < sum(askLens)) {
-    askQuota = sum(askCaps) + spare;
-    askCaps = shareOut(askLens, askW, askQuota, TUNE.askFloor);
-  }
-
-  const out: string[] = [title];
-  for (let i = 0; i < rows.length; i++) {
-    const r = rows[i]!;
-    if (i === 1 && omitted.length > 0) out.push(omitted);
-    const head = `[t${r.turn.n}] `;
-    const ask = r.ask.length > 0 ? lead(r.ask, askCaps[i]!, TUNE.askHead) : '';
-    out.push(ask.length > 0 ? `${head}USER: ${ask}\n` : `${head}(${r.ask.length > 0 ? 'request not shown' : 'no new request'})\n`);
-    if (r.did.length > 0) out.push(r.did + '\n');
-    if (r.steps.length > 0) {
-      if (r.stepsCut > 0) out.push(`(${r.stepsCut} earlier step${r.stepsCut === 1 ? '' : 's'} not shown)\n`);
-      for (const st of r.steps) out.push(st + '\n');
-    }
-    const answer = ansLens[i]! > 0 ? lead(r.answer, ansCaps[i]!, TUNE.answerHead) : '';
-    if (answer.length > 0) out.push(`ASSISTANT: ${answer}\n`);
-  }
-  return out.join('');
-}
 
 /**
  * How likely a file is to matter next. Recent touches count most and fade
@@ -615,9 +320,60 @@ export function renderNames(terms: readonly string[], quota: number, already: st
   return picked.length === 0 ? '' : title + picked.join(', ') + '\n';
 }
 
+const MARKS = { ask: '  | ', note: '  ~ ', call: '  > ', reply: '  = ' } as const;
+
+const LEGEND =
+  '## Timeline\nOne block per request, oldest first, in the original words. Under a request: `|` more of what the person wrote, `>` a tool call (→ the telling line of what came back, ✗ it failed), `~` a working note of the assistant, `=` its closing reply. Lines were picked by rule; what is missing is in the originals.\n';
+
+/** The chosen lines, grouped under the request each belongs to, in the order they happened. */
+export function renderTimeline(turns: readonly Turn[], lines: Lines, chosen: Uint8Array): string {
+  const { units, heads } = lines;
+  const out: string[] = [];
+  let i = 0;
+  while (i < units.length) {
+    const ti = units[i]!.ti;
+    let j = i;
+    const rest: number[] = [];
+    const h = heads[ti]!;
+    for (; j < units.length && units[j]!.ti === ti; j++) if (chosen[j] === 1 && j !== h) rest.push(j);
+    if (rest.length > 0 || (h !== -1 && chosen[h] === 1)) {
+      const n = turns[ti]!.n;
+      out.push(h !== -1 ? `[t${n}] USER: ${units[h]!.text}\n` : `[t${n}] (no new request)\n`);
+      rest.sort((a, b) => {
+        const x = units[a]!;
+        const y = units[b]!;
+        return x.msg - y.msg || x.block - y.block || x.line - y.line;
+      });
+      for (const k of rest) {
+        const u = units[k]!;
+        out.push((u.later ? '  USER: ' : MARKS[u.group]) + u.text + '\n');
+      }
+    }
+    i = j;
+  }
+  return out.length === 0 ? '' : LEGEND + out.join('');
+}
+
+/** What the digest is laid out from. Built once for a conversation, then rendered at whatever size fits. */
+export interface Prepared {
+  ranked: FileEntry[];
+  base: Base;
+  lines: Lines;
+  value: Float64Array;
+}
+
+export function prepare(turns: readonly Turn[], ledger: Ledger, lineWeights: LineWeights = LINE_WEIGHTS): Prepared {
+  const ranked = rankFiles(ledger.files, ledger.lastTurn);
+  const root = commonRoot(ranked.slice(0, 60).map((f) => f.path));
+  const base: Base = { root, cwd: ledger.dirs[0]?.dir ?? '' };
+  const lines = buildLines(turns, base);
+  return { ranked, base, lines, value: worth(lines, lineWeights) };
+}
+
 export interface DigestInput {
   turns: readonly Turn[];
   ledger: Ledger;
+  prepared: Prepared;
   /** Character room for the whole digest. */
   chars: number;
   weights: SectionWeights;
@@ -642,7 +398,7 @@ export function renderDigest(d: DigestInput): string {
   const header = `${MARK} covered="${d.covered}" tail="${d.tail}">\nDigest of the conversation so far, built by rule from the original messages (no model wrote it). ${how}${d.tail > 0 ? ' The most recent messages follow this digest word for word.' : ''}\n\n`;
   const footer = '</foldback>';
   const w = d.weights;
-  const total = w.requests + w.work + w.files + w.commands + w.web + w.errors + w.state + w.terms || 1;
+  const total = w.timeline + w.files + w.commands + w.web + w.errors + w.state + w.names || 1;
   let room = d.chars - header.length - footer.length;
   if (room < 200) room = 200;
 
@@ -659,30 +415,30 @@ export function renderDigest(d: DigestInput): string {
     carry = Math.max(0, quota - text.length);
     return text;
   };
+  const p = d.prepared;
 
   let q = give(w.state);
   const state = took(q, renderState(d.ledger.state, q));
   q = give(w.errors);
   const errors = took(q, renderErrors(d.ledger.errors, q));
-  const ranked = rankFiles(d.ledger.files, d.ledger.lastTurn);
-  const root = commonRoot(ranked.slice(0, 60).map((f) => f.path));
   q = give(w.commands);
-  const rel: Base = { root, cwd: d.ledger.dirs[0]?.dir ?? '' };
-  const commands = took(q, renderCommands(d.ledger.commands, q, rel, d.ledger.dirs));
+  const commands = took(q, renderCommands(d.ledger.commands, q, p.base, d.ledger.dirs));
   q = give(w.web);
   const web = took(q, renderWeb(d.ledger.web, q));
   q = give(w.files);
-  let files = took(q, renderFiles(ranked, q, root));
+  let files = took(q, renderFiles(p.ranked, q, p.base.root));
 
-  const namesBase = base(w.terms);
-  let spent = state.length + errors.length + commands.length + web.length + files.length;
-  const timeline = renderTimeline(d.turns, room - spent - namesBase, w, rel);
+  // The timeline takes what the lists left. Each section is followed by a blank line.
+  const spent = state.length + errors.length + commands.length + web.length + files.length;
+  const namesBase = base(w.names);
+  const lineRoom = room - spent - namesBase - LEGEND.length - 8;
+  const timeline = lineRoom > 0 ? renderTimeline(d.turns, p.lines, fill(p.lines, p.value, lineRoom).chosen) : '';
   // Room the timeline did not need goes to the names first, then to a longer file list.
-  const namesRoom = Math.min(room - spent - timeline.length, Math.max(namesBase, Math.floor(room * 0.25)));
+  const namesRoom = Math.min(room - spent - timeline.length - 8, Math.max(namesBase, Math.floor(room * 0.25)));
   let names = renderNames(d.ledger.terms, namesRoom, timeline + files + commands + web + errors + state);
-  const over = room - spent - timeline.length - names.length;
+  const over = room - spent - timeline.length - names.length - 8;
   if (over > 200) {
-    files = renderFiles(ranked, q + over, root);
+    files = renderFiles(p.ranked, q + over, p.base.root);
     names = renderNames(d.ledger.terms, namesRoom, timeline + files + commands + web + errors + state);
   }
 

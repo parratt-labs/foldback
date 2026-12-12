@@ -31,7 +31,10 @@
     "bench": "npm run build:dev && node --max-old-space-size=8192 .build/bench/head-to-head.js",
     "bench:public": "npm run build:dev && node .build/bench/fetch-public.js && node .build/bench/head-to-head.js --root bench/data/public",
     "prepublishOnly": "npm run build && npm test",
-    "bench:live": "npm run build:dev && node .build/bench/fetch-public.js && node .build/bench/head-to-head.js --root bench/data/public --quiet --cases bench/data/cases && node .build/bench/live.js"
+    "bench:live": "npm run build:dev && node .build/bench/fetch-public.js && node .build/bench/head-to-head.js --root bench/data/public --quiet --cases bench/data/cases && node .build/bench/live.js",
+    "bench:presence": "npm run build:dev && node --max-old-space-size=6144 .build/bench/presence.js --brief 0.4",
+    "bench:fresh": "npm run build:dev && node .build/bench/fetch-public.js --set fresh && node .build/bench/head-to-head.js --root bench/data/fresh --quiet --cases bench/data/fresh-cases && node .build/bench/live.js --root bench/data/fresh --recorded bench/data/fresh-cases --out bench/results/live-fresh.json --arms llm,llm1,foldback,brief,next",
+    "fit": "npm run build:dev && node --max-old-space-size=8192 .build/bench/fit.js"
   },
   "keywords": [
     "llm",

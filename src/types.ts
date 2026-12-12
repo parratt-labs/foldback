@@ -41,10 +41,8 @@ export interface Archive {
 
 /** Relative share of the digest each section may use. A section that needs less passes its room on. */
 export interface SectionWeights {
-  /** What the person asked, turn by turn. */
-  requests: number;
-  /** What the assistant answered, and the step log of the latest turns. */
-  work: number;
+  /** The requests, one block each: what was asked, what was done, how it ended. */
+  timeline: number;
   /** Files touched. */
   files: number;
   /** Shell commands run. */
@@ -56,7 +54,7 @@ export interface SectionWeights {
   /** The latest todo list or plan. */
   state: number;
   /** Code names (identifiers) the rest of the digest does not already show. */
-  terms: number;
+  names: number;
 }
 
 export interface CompactOptions {
@@ -87,6 +85,11 @@ export interface CompactOptions {
   recallToolName?: string | false;
   /** Overrides for the section shares. */
   weights?: Partial<SectionWeights>;
+  /**
+   * How much each measurement of a line counts towards keeping it. Default:
+   * the constants shipped with the package. For experiments; see src/weights.ts.
+   */
+  lineWeights?: Record<'ask' | 'reply' | 'note' | 'call', readonly number[]>;
   /** Compact even when the conversation already fits the budget. Default false. */
   force?: boolean;
 }

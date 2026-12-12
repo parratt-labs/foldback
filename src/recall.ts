@@ -4,14 +4,14 @@ import { buildTurns } from './turns.js';
 import type { Turn } from './turns.js';
 import type { Archive, Block, Format, Msg, RecallRequest } from './types.js';
 
-interface View {
+export interface View {
   msgs: Msg[];
   turns?: Turn[];
 }
 
 const views = new WeakMap<Archive, View>();
 
-function view(archive: Archive): View {
+export function view(archive: Archive): View {
   let v = views.get(archive);
   if (v === undefined || v.msgs.length !== archive.messages.length) {
     v = { msgs: normalize(archive.messages, archive.format) };
@@ -20,7 +20,7 @@ function view(archive: Archive): View {
   return v;
 }
 
-function label(m: Msg, b: Block): string {
+export function label(m: Msg, b: Block): string {
   switch (b.kind) {
     case 'text':
       return m.role === 'user' ? 'USER' : m.role === 'assistant' ? 'ASSISTANT' : 'SYSTEM';

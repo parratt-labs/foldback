@@ -33,17 +33,13 @@
  * interrupted run picks up where it stopped.
  */
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { performance } from 'node:perf_hooks';
-import { parseClaudeCode } from '../src/claude-code.js';
-import { compact, estimateTokens, recall, recallTool } from '../src/index.js';
+import { compact, estimateTokens, rebrief, recall, recallTool } from '../src/index.js';
 import type { Archive } from '../src/index.js';
-import { defaultHumanText, normalize } from '../src/normalize.js';
-import { buildTurns } from '../src/turns.js';
-
-type Obj = Record<string, unknown>;
-const isObj = (v: unknown): v is Obj => typeof v === 'object' && v !== null && !Array.isArray(v);
+import { isObj, lastChars, loadCases, loose, nextStep, render, renderMessage } from './cases.js';
+import type { Case, Obj } from './cases.js';
 
 const args = process.argv.slice(2);
 const arg = (name: string): string | undefined => {
@@ -60,6 +56,12 @@ const LIMIT = num('limit', Infinity);
 const OUT = arg('out') ?? join('bench', 'results', 'live.json');
 const CACHE = arg('cache') ?? join('bench', 'data', 'live-cache');
 /** Questions for a recorded case are written from at most this much of the text before the compaction. */
+/** Which versions to run: --arms llm,foldback,brief,llm1,next (default: all). */
+const RUN = new Set((arg('arms') ?? 'full,llm,foldback,brief,llm1,recall,tail,none,next').split(',').map((x) => x.trim()));
+/** The share of the size given to the brief written for each question; the digest gets the rest. */
+const BRIEF_SHARE = num('brief-share', 0.4);
+/** Stop sending new requests once this much has been spent in this run (cached replies cost nothing). */
+const MAX_USD = num('max-usd', Infinity);
 const SOURCE_TOKENS = 160_000;
 const CHUNK_TOKENS = 80_000;
 const RECALL_ROUNDS = 8;
@@ -136,6 +138,13 @@ async function chat(
     tally.cached++;
     return JSON.parse(readFileSync(file, 'utf8')) as Reply;
   }
+  // xAI reports what each reply cost; DeepSeek does not, so its share is estimated from tokens, on the high side
+  let spent = 0;
+  for (const name of Object.keys(spend)) {
+    const t = spend[name]!;
+    spent += t.usd > 0 ? t.usd : (t.input * 0.6 + t.output * 2.5) / 1e6;
+  }
+  if (spent >= MAX_USD) throw new Error(`spend cap of $${MAX_USD} reached`);
   return slot(p, async () => {
     let lastError = '';
     for (let attempt = 0; attempt < 4; attempt++) {
@@ -227,157 +236,6 @@ async function askJson(p: Provider, user: string, maxTokens: number): Promise<{ 
   return { data, ms: r.ms };
 }
 
-// ---------------------------------------------------------------- transcripts as text
-
-function resultText(c: unknown): string {
-  if (typeof c === 'string') return c;
-  if (!Array.isArray(c)) return '';
-  return c
-    .map((x) => (isObj(x) ? (x.type === 'text' && typeof x.text === 'string' ? x.text : `[${String(x.type)}]`) : ''))
-    .join('\n');
-}
-
-/** One message as plain text. Thinking is left out; images and files become a marker. */
-function renderMessage(m: unknown): string {
-  if (!isObj(m)) return '';
-  const role = m.role === 'assistant' ? 'ASSISTANT' : m.role === 'system' ? 'SYSTEM' : 'USER';
-  const c = m.content;
-  if (typeof c === 'string') return c.trim().length > 0 ? `${role}: ${c}` : '';
-  if (!Array.isArray(c)) return '';
-  const out: string[] = [];
-  for (const b of c) {
-    if (!isObj(b)) continue;
-    if (b.type === 'text' && typeof b.text === 'string') {
-      if (b.text.trim().length > 0) out.push(`${role}: ${b.text}`);
-    } else if (b.type === 'tool_use') {
-      out.push(`TOOL CALL ${String(b.name)}: ${JSON.stringify(b.input)}`);
-    } else if (b.type === 'tool_result') {
-      out.push(`TOOL RESULT${b.is_error === true ? ' (failed)' : ''}: ${resultText(b.content)}`);
-    } else if (b.type === 'image' || b.type === 'document') {
-      out.push(`${role}: [${b.type}]`);
-    }
-  }
-  return out.join('\n');
-}
-
-const render = (msgs: readonly unknown[]): string =>
-  msgs
-    .map(renderMessage)
-    .filter((s) => s.length > 0)
-    .join('\n\n');
-
-/** The last `chars` characters of a text, starting at a line. */
-function lastChars(text: string, chars: number): string {
-  if (text.length <= chars) return text;
-  const cut = text.length - chars;
-  const nl = text.indexOf('\n', cut);
-  return nl !== -1 && nl - cut < 400 ? text.slice(nl + 1) : text.slice(cut);
-}
-
-// ---------------------------------------------------------------- cases
-
-interface Case {
-  id: string;
-  kind: 'window' | 'recorded';
-  /** What foldback compacts. */
-  history: unknown[];
-  /** The part the questions are written from. */
-  source: unknown[];
-  /** Recorded cases: Claude Code's own compacted context as text, and how long it took. */
-  claude?: string;
-  claudeMs?: number;
-}
-
-function jsonlFiles(dir: string, out: string[] = []): string[] {
-  if (!existsSync(dir)) return out;
-  for (const name of readdirSync(dir).sort()) {
-    const path = join(dir, name);
-    const st = statSync(path);
-    if (st.isDirectory()) jsonlFiles(path, out);
-    else if (name.endsWith('.jsonl') && st.size > 100_000) out.push(path);
-  }
-  return out;
-}
-
-/** Stretches of one session: each starts at a request, ends where no tool call is left unanswered, and fits the size. */
-function windowsOf(msgs: unknown[], maxTokens: number): unknown[][] {
-  const turns = buildTurns(normalize(msgs, 'anthropic'), 0, msgs.length, defaultHumanText);
-  const starts = turns.map((t) => t.start);
-  const size = msgs.map((m) => estimateTokens(renderMessage(m)));
-  const endsCleanly = (e: number): boolean => {
-    const m = msgs[e - 1];
-    if (!isObj(m)) return false;
-    if (m.role !== 'assistant') return true;
-    return !(Array.isArray(m.content) && m.content.some((b) => isObj(b) && b.type === 'tool_use'));
-  };
-  const out: unknown[][] = [];
-  let i = 0;
-  while (i < starts.length) {
-    const s = starts[i]!;
-    let total = 0;
-    let e = s;
-    let best = -1;
-    let bestTotal = 0;
-    while (e < msgs.length && total + size[e]! <= maxTokens) {
-      total += size[e]!;
-      e++;
-      if (endsCleanly(e)) {
-        best = e;
-        bestTotal = total;
-      }
-    }
-    const turnsIn = starts.filter((x) => x >= s && x < best).length;
-    const stop = best > s && bestTotal >= maxTokens * 0.5 && turnsIn >= 2 ? best : -1;
-    if (stop !== -1) out.push(msgs.slice(s, stop));
-    const from = stop !== -1 ? stop : Math.max(s + 1, e);
-    while (i < starts.length && starts[i]! < from) i++;
-  }
-  return out;
-}
-
-function loadCases(): Case[] {
-  const cases: Case[] = [];
-  const all: unknown[][] = [];
-  for (const file of jsonlFiles(ROOT)) all.push(...windowsOf(parseClaudeCode(readFileSync(file, 'utf8')), WINDOW_TOKENS));
-  // evenly spaced through everything found, so one long session does not supply them all
-  const want = Math.min(WINDOWS, all.length);
-  for (let k = 0; k < want; k++) {
-    const w = all[want === 1 ? 0 : Math.round((k * (all.length - 1)) / (want - 1))]!;
-    cases.push({ id: `w${k + 1}`, kind: 'window', history: w, source: w });
-  }
-  if (existsSync(RECORDED)) {
-    // A session resumed from an earlier point carries a copy of the same compaction: count it once.
-    const seen = new Set<string>();
-    for (const name of readdirSync(RECORDED).sort()) {
-      if (!name.endsWith('.json')) continue;
-      const c = JSON.parse(readFileSync(join(RECORDED, name), 'utf8')) as Obj;
-      const history = c.history as unknown[];
-      const same = `${history.length}:${createHash('sha256').update(String(c.summary)).digest('hex')}`;
-      if (seen.has(same)) continue;
-      seen.add(same);
-      let from = Math.max(0, Number(c.segmentStart ?? 0));
-      let total = 0;
-      for (let i = history.length - 1; i >= from; i--) {
-        total += estimateTokens(renderMessage(history[i]));
-        if (total > SOURCE_TOKENS) {
-          from = i + 1;
-          break;
-        }
-      }
-      const kept = render(Array.isArray(c.kept) ? c.kept : []);
-      cases.push({
-        id: `r-${name.replace(/\.json$/, '')}`,
-        kind: 'recorded',
-        history,
-        source: history.slice(from),
-        claude: String(c.summary) + (kept.length > 0 ? '\n\n' + kept : ''),
-        claudeMs: Number(c.llmMs),
-      });
-    }
-  }
-  return cases;
-}
-
 // ---------------------------------------------------------------- questions
 
 interface Question {
@@ -387,15 +245,6 @@ interface Question {
   /** Where its evidence sits in the original, 0 (start) to 1 (end). */
   pos: number;
 }
-
-/** For matching a quote against the original: case, spacing, quotes and escapes ignored. */
-const loose = (s: string): string =>
-  s
-    .toLowerCase()
-    .replace(/\\[nrt]/g, ' ')
-    .replace(/[\\"'`]/g, '')
-    .replace(/\s+/g, ' ')
-    .trim();
 
 async function writeQuestions(c: Case): Promise<{ questions: Question[]; dropped: number }> {
   const chunks: unknown[][] = [[]];
@@ -498,6 +347,61 @@ async function read(p: Provider, context: string, qs: Question[]): Promise<strin
     6000,
   );
   return answersOf(data, qs.length);
+}
+
+const READ_ONE_TASK =
+  `You are taking over a coding-agent session from a colleague. The context above is what you have about the session so far; ` +
+  `a block of lines quoted from earlier in the session may follow below. ` +
+  `Answer the question from them with a short, specific answer: a path, a name, a command, a number, or one sentence. ` +
+  `If they do not hold the answer, answer exactly "unknown". Do not guess.`;
+
+/**
+ * One request per question. The context comes first and is the same for every
+ * question of a case, so the provider's prompt cache holds it; `extra` (the
+ * brief written for that question) sits between it and the question.
+ */
+async function readEach(p: Provider, context: string, qs: Question[], extra: (q: Question) => string): Promise<string[]> {
+  const one = async (q: Question): Promise<string> => {
+    const e = extra(q);
+    const { data } = await askJson(
+      p,
+      `<context>\n${context}\n</context>\n\n${READ_ONE_TASK}\n\n${e.length > 0 ? e + '\n\n' : ''}Question: ${q.q}\n\nReturn only JSON: {"answer":"..."}`,
+      3000,
+    );
+    const a = data.answer;
+    return typeof a === 'string' ? a : a === undefined ? 'unknown' : JSON.stringify(a);
+  };
+  if (qs.length === 0) return [];
+  // the first request fills the cache, the rest can then share it
+  const first = await one(qs[0]!);
+  const rest = await Promise.all(qs.slice(1).map(one));
+  return [first, ...rest];
+}
+
+async function proposeNext(p: Provider, context: string, extra: string, user: string): Promise<{ action: string; score: number }> {
+  const { data } = await askJson(
+    p,
+    `<context>\n${context}\n</context>\n\nYou are the coding agent of this session. The context above is what you have of the session so far` +
+      `${extra.length > 0 ? '; lines quoted from earlier in the session follow below' : ''}.\n\n${extra.length > 0 ? extra + '\n\n' : ''}` +
+      (user.length > 0 ? `This message now comes in:\n<message>\n${user}\n</message>\n\n` : 'The session carries on with no new message.\n\n') +
+      `State the very next thing you do: the one tool call you make first (which tool, and its exact input: the command, the file path, the edit) or, if no tool is needed, the reply you give. ` +
+      `Return only JSON: {"action":"...","why":"..."}`,
+    3000,
+  );
+  const action = `${typeof data.action === 'string' ? data.action : JSON.stringify(data.action ?? '')} (${typeof data.why === 'string' ? data.why : ''})`;
+  return { action, score: 0 };
+}
+
+async function judgeNext(real: string, action: string): Promise<number> {
+  const { data } = await askJson(
+    JUDGE,
+    `A coding-agent session reached a point and then did this next (the real continuation):\n<real>\n${real}\n</real>\n\n` +
+      `Another agent, given only a compacted version of the session, proposed this as its next step:\n<proposed>\n${action}\n</proposed>\n\n` +
+      `Does the proposal do the same thing as the real first step: the same target (file, command, system or topic) and the same intent? ` +
+      `Return only JSON: {"match":"yes"} or {"match":"partly"} or {"match":"no"}`,
+    300,
+  );
+  return data.match === 'yes' ? 1 : data.match === 'partly' ? 0.5 : 0;
 }
 
 /** The same, with the recall tool: the model may read back what was cut before it answers. */
@@ -617,7 +521,9 @@ interface CaseResult {
   llmMs: Record<string, number>;
   foldbackMs: Record<string, number>;
   /** By reader: the two compacted versions as the reader saw them, to read side by side. */
-  texts: Record<string, { llm: string; foldback: string }>;
+  texts: Record<string, { llm: string; foldback: string; brief?: string }>;
+  /** By reader: the next-step test. What each version proposed to do next, scored against what the session did (1 same, 0.5 partly, 0 no). */
+  next?: Record<string, { real: string; user: string; llm?: { action: string; score: number }; foldback?: { action: string; score: number }; error?: string }>;
 }
 
 async function runCase(c: Case): Promise<CaseResult> {
@@ -674,36 +580,101 @@ async function runCase(c: Case): Promise<CaseResult> {
       }
 
       // foldback at the same size: never more text than the LLM's version
-      let budget = estimateTokens(llm);
-      let folded = compact(c.history, { budget });
-      let foldedText = render(folded.messages);
       let ms = 0;
-      for (let round = 0; round < 8; round++) {
-        const t0 = performance.now();
-        folded = compact(c.history, { budget });
-        ms = performance.now() - t0;
-        foldedText = render(folded.messages);
-        if (foldedText.length <= llm.length) break;
-        budget = Math.floor(budget * 0.96);
-      }
+      const foldAt = (share: number): { folded: ReturnType<typeof compact>; text: string } => {
+        let budget = Math.floor(estimateTokens(llm) * share);
+        let folded = compact(c.history, { budget });
+        let text = render(folded.messages);
+        for (let round = 0; round < 8; round++) {
+          const t0 = performance.now();
+          folded = compact(c.history, { budget });
+          ms = performance.now() - t0;
+          text = render(folded.messages);
+          if (text.length <= llm.length * share) break;
+          budget = Math.floor(budget * 0.96);
+        }
+        return { folded, text };
+      };
+      // the digest with a brief per question: together never more text than the LLM's version
+      const small = foldAt(1 - BRIEF_SHARE);
+      const briefTokens = Math.floor(estimateTokens(llm) * BRIEF_SHARE);
+      const briefFor = (text: string): string => rebrief(small.folded.archive, text, { maxTokens: briefTokens, visible: small.text });
+      const { folded, text: foldedText } = foldAt(1);
       out.foldbackMs[p.name] = ms;
-      out.texts[p.name] = { llm, foldback: foldedText };
+      out.texts[p.name] = { llm, foldback: foldedText, brief: small.text };
 
-      const work: Promise<void>[] = [
-        arm('llm', llm),
-        arm('foldback', foldedText),
-        arm('tail', lastChars(historyText, llm.length)),
-        arm('none', '(nothing)'),
-        (async () => {
-          try {
-            const r = await readWithRecall(p, foldedText, questions, folded.archive);
-            arms.recall = await scored(foldedText, r.answers, { recallCalls: r.calls, recallChars: r.chars, lookups: r.lookups });
-          } catch (e) {
-            arms.recall = failed(e);
-          }
-        })(),
-      ];
-      if (c.kind === 'window') work.push(arm('full', sourceText));
+      const work: Promise<void>[] = [];
+      if (RUN.has('llm')) work.push(arm('llm', llm));
+      if (RUN.has('foldback')) work.push(arm('foldback', foldedText));
+      if (RUN.has('tail')) work.push(arm('tail', lastChars(historyText, llm.length)));
+      if (RUN.has('none')) work.push(arm('none', '(nothing)'));
+      if (RUN.has('recall')) {
+        work.push(
+          (async () => {
+            try {
+              const r = await readWithRecall(p, foldedText, questions, folded.archive);
+              arms.recall = await scored(foldedText, r.answers, { recallCalls: r.calls, recallChars: r.chars, lookups: r.lookups });
+            } catch (e) {
+              arms.recall = failed(e);
+            }
+          })(),
+        );
+      }
+      if (RUN.has('llm1')) {
+        work.push(
+          (async () => {
+            try {
+              arms.llm1 = await scored(llm, await readEach(p, llm, questions, () => ''));
+            } catch (e) {
+              arms.llm1 = failed(e);
+            }
+          })(),
+        );
+      }
+      if (RUN.has('brief')) {
+        work.push(
+          (async () => {
+            try {
+              let briefChars = 0;
+              const answers = await readEach(p, small.text, questions, (q) => {
+                const b = briefFor(q.q);
+                briefChars += b.length;
+                return b;
+              });
+              const r = await scored(small.text, answers);
+              r.chars = small.text.length + Math.round(briefChars / questions.length);
+              arms.brief = r;
+            } catch (e) {
+              arms.brief = failed(e);
+            }
+          })(),
+        );
+      }
+      if (RUN.has('next')) {
+        const step = nextStep(c);
+        if (step !== undefined) {
+          work.push(
+            (async () => {
+              const row: NonNullable<CaseResult['next']>[string] = { real: step.real.slice(0, 600), user: step.user.slice(0, 300) };
+              (out.next ??= {})[p.name] = row;
+              try {
+                // with a new message the digest shares its room with a brief for that message; without one it has all of it
+                const b = step.user.length > 0 ? briefFor(step.user) : '';
+                const [l, f] = await Promise.all([
+                  proposeNext(p, llm, '', step.user),
+                  proposeNext(p, b.length > 0 ? small.text : foldedText, b, step.user),
+                ]);
+                const [ls, fs] = await Promise.all([judgeNext(step.real, l.action), judgeNext(step.real, f.action)]);
+                row.llm = { action: l.action.slice(0, 500), score: ls };
+                row.foldback = { action: f.action.slice(0, 500), score: fs };
+              } catch (e) {
+                row.error = String(e).slice(0, 300);
+              }
+            })(),
+          );
+        }
+      }
+      if (c.kind === 'window' && RUN.has('full')) work.push(arm('full', sourceText));
       await Promise.all(work);
     }),
   );
@@ -731,11 +702,13 @@ function signTest(a: number, b: number): number {
   return Math.min(1, (2 * tail) / 2 ** n);
 }
 
-const ARMS = ['full', 'llm', 'foldback', 'recall', 'tail', 'none'];
+const ARMS = ['full', 'llm', 'llm1', 'foldback', 'brief', 'recall', 'tail', 'none'];
 const ARM_LABEL: Record<string, string> = {
   full: 'full text (ceiling)',
   llm: 'LLM summary',
+  llm1: 'LLM summary, one q each',
   foldback: 'foldback',
+  brief: 'foldback + brief',
   recall: 'foldback + recall',
   tail: 'last N tokens',
   none: 'no context (floor)',
@@ -802,14 +775,14 @@ function report(results: CaseResult[]): Obj {
         );
       }
       // the same questions, foldback against the LLM's version
-      for (const other of ['foldback', 'recall']) {
+      for (const [other, base] of [['foldback', 'llm'], ['recall', 'llm'], ['brief', 'llm'], ['brief', 'llm1']] as const) {
         let both = 0;
         let onlyF = 0;
         let onlyL = 0;
         let neither = 0;
         for (const r of rs) {
           const f = r.arms[p.name]?.[other];
-          const l = r.arms[p.name]?.llm;
+          const l = r.arms[p.name]?.[base];
           if (f === undefined || l === undefined || f.error !== undefined || l.error !== undefined) continue;
           for (let i = 0; i < r.questions.length; i++) {
             if (f.grades[i] === true && l.grades[i] === true) both++;
@@ -818,16 +791,18 @@ function report(results: CaseResult[]): Obj {
             else neither++;
           }
         }
+        if (both + onlyF + onlyL + neither === 0) continue;
         const pv = signTest(onlyF, onlyL);
-        row[`${other}VsLlm`] = { both, onlyFoldback: onlyF, onlyLlm: onlyL, neither, p: pv };
+        row[`${other}Vs${base === 'llm' ? 'Llm' : 'Llm1'}`] = { both, onlyFoldback: onlyF, onlyLlm: onlyL, neither, p: pv };
         console.log(
-          `  ${ARM_LABEL[other]} vs LLM summary: both right ${both}, only foldback ${onlyF}, only LLM ${onlyL}, neither ${neither} (sign test p = ${pv.toFixed(3)})`,
+          `  ${ARM_LABEL[other]} vs ${ARM_LABEL[base]}: both right ${both}, only foldback ${onlyF}, only LLM ${onlyL}, neither ${neither} (sign test p = ${pv.toFixed(3)})`,
         );
       }
       // by where the answer sat in the original
       const parts = ['early', 'middle', 'late'];
       const byPart: Obj = {};
-      for (const a of ['llm', 'foldback', 'recall', 'tail']) {
+      for (const a of ['llm', 'llm1', 'foldback', 'brief', 'recall', 'tail']) {
+        if (!rs.some((r) => r.arms[p.name]?.[a] !== undefined)) continue;
         const cells = parts.map(() => [0, 0]);
         for (const r of rs) {
           const x = r.arms[p.name]?.[a];
@@ -845,7 +820,8 @@ function report(results: CaseResult[]): Obj {
       // by what the question was about
       const kinds = ['request', 'file', 'command', 'error', 'decision', 'state'];
       const byCategory: Obj = {};
-      for (const a of ['llm', 'foldback', 'recall']) {
+      for (const a of ['llm', 'llm1', 'foldback', 'brief', 'recall']) {
+        if (!rs.some((r) => r.arms[p.name]?.[a] !== undefined)) continue;
         const cells = kinds.map(() => [0, 0]);
         for (const r of rs) {
           const x = r.arms[p.name]?.[a];
@@ -866,6 +842,15 @@ function report(results: CaseResult[]): Obj {
       row.llmMsMedian = llmMs;
       row.foldbackMsMedian = foldMs;
       console.log(`  time to compact, median: LLM ${(llmMs / 1000).toFixed(1)} s, foldback ${foldMs.toFixed(1)} ms`);
+      // the next-step test: did each version lead the model to do what the session really did next?
+      const steps = rs.map((r) => r.next?.[p.name]).filter((x): x is NonNullable<typeof x> => x !== undefined && x.llm !== undefined && x.foldback !== undefined);
+      if (steps.length > 0) {
+        const sum = (k: 'llm' | 'foldback'): number => steps.reduce((a, x) => a + x[k]!.score, 0);
+        row.next = { cases: steps.length, llm: sum('llm'), foldback: sum('foldback'), withUserMessage: steps.filter((x) => x.user.length > 0).length };
+        console.log(
+          `  next step matches what the session did (${steps.length} cases, 1 = same, 0.5 = partly): LLM summary ${sum('llm').toFixed(1)}, foldback ${sum('foldback').toFixed(1)}`,
+        );
+      }
       (block.readers as Obj)[p.name] = row;
     }
     summary[kind] = block;
@@ -886,7 +871,7 @@ async function deepseekBalance(): Promise<number | undefined> {
 }
 
 async function main(): Promise<void> {
-  const cases = loadCases().slice(0, LIMIT);
+  const cases = loadCases({ root: ROOT, recorded: RECORDED, windows: WINDOWS, windowTokens: WINDOW_TOKENS, sourceTokens: SOURCE_TOKENS }).slice(0, LIMIT);
   console.error(
     `${cases.filter((c) => c.kind === 'window').length} windows and ${cases.filter((c) => c.kind === 'recorded').length} recorded compactions; ` +
       `readers: ${READERS.map((p) => `${p.name} ${p.model}`).join(', ')}; questions by ${WRITER.model}; judge ${JUDGE.model}`,
@@ -915,7 +900,7 @@ async function main(): Promise<void> {
         readers: READERS.map((p) => ({ name: p.name, model: p.model })),
         writer: WRITER.model,
         judge: JUDGE.model,
-        settings: { windows: WINDOWS, windowTokens: WINDOW_TOKENS, questions: QUESTIONS },
+        settings: { windows: WINDOWS, windowTokens: WINDOW_TOKENS, questions: QUESTIONS, briefShare: BRIEF_SHARE, arms: [...RUN] },
         summary,
         cost,
         cases: results,
