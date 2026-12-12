@@ -1,5 +1,11 @@
-/** Wire format of a message array. */
-export type Format = 'anthropic' | 'openai';
+/**
+ * Shape of a message array.
+ * - `anthropic`: Anthropic Messages.
+ * - `openai`: OpenAI Chat Completions.
+ * - `responses`: OpenAI Responses input items, including the OpenAI Agents SDK's items.
+ * - `ai-sdk`: Vercel AI SDK model messages.
+ */
+export type Format = 'anthropic' | 'openai' | 'responses' | 'ai-sdk';
 
 export type Role = 'system' | 'user' | 'assistant' | 'tool';
 

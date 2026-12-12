@@ -1,7 +1,7 @@
 {
   "name": "foldback",
-  "version": "0.1.1",
-  "description": "Instant AI chat compaction that remembers up to 30% more than an AI-written summary. Plain code, no model call.",
+  "version": "0.2.0",
+  "description": "Instant AI chat compaction that remembers up to 30% more than an AI-written summary. Plain code, no model call. Works with the Vercel AI SDK, LangChain and the OpenAI Agents SDK.",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -13,6 +13,18 @@
     "./claude-code": {
       "types": "./dist/claude-code.d.ts",
       "default": "./dist/claude-code.js"
+    },
+    "./ai-sdk": {
+      "types": "./dist/ai-sdk.d.ts",
+      "default": "./dist/ai-sdk.js"
+    },
+    "./langchain": {
+      "types": "./dist/langchain.d.ts",
+      "default": "./dist/langchain.js"
+    },
+    "./openai-agents": {
+      "types": "./dist/openai-agents.d.ts",
+      "default": "./dist/openai-agents.js"
     }
   },
   "files": [
@@ -27,7 +39,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "build:dev": "tsc -p tsconfig.dev.json",
-    "test": "npm run build:dev && node --test .build/test/",
+    "test": "npm run build:dev && node --test .build/test/*.test.js",
     "bench": "npm run build:dev && node --max-old-space-size=8192 .build/bench/head-to-head.js",
     "bench:public": "npm run build:dev && node .build/bench/fetch-public.js && node .build/bench/head-to-head.js --root bench/data/public",
     "prepublishOnly": "npm run build && npm test",
@@ -45,7 +57,12 @@
     "context-engineering",
     "anthropic",
     "openai",
-    "deterministic"
+    "deterministic",
+    "ai-sdk",
+    "vercel-ai",
+    "langchain",
+    "openai-agents",
+    "responses-api"
   ],
   "license": "MIT",
   "repository": {
@@ -56,8 +73,33 @@
   "bugs": {
     "url": "https://github.com/kyleparratt-98/foldback/issues"
   },
+  "peerDependencies": {
+    "@langchain/core": ">=1.1.0",
+    "@openai/agents": ">=0.10.0",
+    "ai": ">=5.0.0",
+    "langchain": ">=1.0.0"
+  },
+  "peerDependenciesMeta": {
+    "@langchain/core": {
+      "optional": true
+    },
+    "@openai/agents": {
+      "optional": true
+    },
+    "ai": {
+      "optional": true
+    },
+    "langchain": {
+      "optional": true
+    }
+  },
   "devDependencies": {
+    "@langchain/core": "^1.5.4",
+    "@openai/agents": "^0.23.2",
     "@types/node": "^18.19.0",
-    "typescript": "^5.6.0"
+    "ai": "^7.1.5",
+    "langchain": "^1.6.11",
+    "typescript": "^5.6.0",
+    "zod": "^4.6.7"
   }
 }

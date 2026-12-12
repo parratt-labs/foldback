@@ -56,12 +56,110 @@ function shrinkValue(v: unknown, cap: number, ref: string): unknown {
   return v;
 }
 
+type Obj = Record<string, unknown>;
+
+/** Clip the text parts of a content value: a string, or a list of parts whose blocks line up with it. */
+function shrinkContent(raw: Obj, m: Msg, textCap: number, ref: (bi: number) => string): Obj {
+  const content = raw.content;
+  if (typeof content === 'string') {
+    return content.length > textCap ? { ...raw, content: clip(content, textCap, ref(0)) } : raw;
+  }
+  if (!Array.isArray(content)) return raw;
+  return {
+    ...raw,
+    content: content.map((b: unknown, bi: number) => {
+      const nb = m.blocks[bi];
+      if (isObj(b) && nb?.kind === 'text' && nb.text.length > textCap && typeof b.text === 'string') {
+        return { ...b, text: clip(b.text, textCap, ref(bi)) };
+      }
+      return b;
+    }),
+  };
+}
+
+/** A string clipped, or a structure with its long strings clipped. */
+const shrinkAny = (v: unknown, cap: number, ref: string): unknown =>
+  typeof v === 'string' ? clip(v, cap, ref) : shrinkValue(v, cap, ref);
+
+/** One OpenAI Responses or Agents SDK item. */
+function shrinkResponses(raw: Obj, m: Msg, blockCap: number, textCap: number, ref: (bi: number) => string): unknown {
+  const t = typeof raw.type === 'string' ? raw.type : 'message';
+  if (t === 'message') return shrinkContent(raw, m, textCap, ref);
+  const copy: Obj = { ...raw };
+  m.blocks.forEach((b, bi) => {
+    if (b.text.length <= blockCap) return;
+    if (b.kind === 'result') {
+      for (const key of ['output', 'outputs', 'results']) {
+        if (raw[key] != null) copy[key] = shrinkAny(raw[key], blockCap, ref(bi));
+      }
+    } else if (b.kind === 'call') {
+      if (typeof raw.arguments === 'string') {
+        copy.arguments =
+          isObj(b.input) || Array.isArray(b.input)
+            ? JSON.stringify(shrinkValue(b.input, blockCap >> 1, ref(bi)))
+            : clip(raw.arguments, blockCap, ref(bi));
+      }
+      for (const key of ['input', 'action', 'operation', 'code']) {
+        if (raw[key] != null) copy[key] = shrinkAny(raw[key], blockCap >> 1, ref(bi));
+      }
+    }
+  });
+  return copy;
+}
+
+/** A Vercel AI SDK tool output, clipped. JSON is turned into text so it really gets shorter. */
+function shrinkAiOutput(o: unknown, cap: number, ref: string): unknown {
+  if (!isObj(o) || typeof o.type !== 'string') return shrinkAny(o, cap, ref);
+  switch (o.type) {
+    case 'text':
+    case 'error-text':
+      return typeof o.value === 'string' ? { ...o, value: clip(o.value, cap, ref) } : o;
+    case 'json':
+      return { type: 'text', value: clip(JSON.stringify(o.value) ?? '', cap, ref) };
+    case 'error-json':
+      return { type: 'error-text', value: clip(JSON.stringify(o.value) ?? '', cap, ref) };
+    case 'content':
+      if (!Array.isArray(o.value)) return o;
+      return {
+        ...o,
+        value: o.value.map((v: unknown) => (isObj(v) && typeof v.text === 'string' ? { ...v, text: clip(v.text, cap, ref) } : v)),
+      };
+    default:
+      return o;
+  }
+}
+
+/** One Vercel AI SDK model message. */
+function shrinkAiSdk(raw: Obj, m: Msg, blockCap: number, textCap: number, ref: (bi: number) => string): unknown {
+  const content = raw.content;
+  if (!Array.isArray(content)) return shrinkContent(raw, m, textCap, ref);
+  return {
+    ...raw,
+    content: content.map((p: unknown, bi: number) => {
+      const nb = m.blocks[bi];
+      if (!isObj(p) || nb === undefined) return p;
+      if (nb.kind === 'text' && nb.text.length > textCap && typeof p.text === 'string') {
+        return { ...p, text: clip(p.text, textCap, ref(bi)) };
+      }
+      if (nb.kind === 'call' && nb.text.length > blockCap) {
+        const key = 'input' in p ? 'input' : 'args';
+        return { ...p, [key]: shrinkAny(p[key], blockCap >> 1, ref(bi)) };
+      }
+      if (nb.kind === 'result' && nb.text.length > blockCap) {
+        const key = 'output' in p ? 'output' : 'result';
+        return { ...p, [key]: shrinkAiOutput(p[key], blockCap, ref(bi)) };
+      }
+      return p;
+    }),
+  };
+}
+
 /**
  * A copy of a kept message with oversized tool inputs, tool results and texts
  * clipped. Messages with nothing oversized are returned as they are, and
  * thinking blocks are never touched.
  */
-function shrinkMessage(raw: unknown, m: Msg, blockCap: number, textCap: number): unknown {
+function shrinkMessage(raw: unknown, m: Msg, blockCap: number, textCap: number, format: Format): unknown {
   let over = false;
   for (const b of m.blocks) {
     if ((b.kind === 'call' || b.kind === 'result') && b.text.length > blockCap) over = true;
@@ -70,6 +168,8 @@ function shrinkMessage(raw: unknown, m: Msg, blockCap: number, textCap: number):
   }
   if (!over || !isObj(raw)) return raw;
   const ref = (bi: number): string => `m${m.index}.${bi}`;
+  if (format === 'responses') return shrinkResponses(raw, m, blockCap, textCap, ref);
+  if (format === 'ai-sdk') return shrinkAiSdk(raw, m, blockCap, textCap, ref);
   if (m.role === 'tool') return { ...raw, content: clip(m.blocks[0]!.text, blockCap, ref(0)) };
 
   const copy: Record<string, unknown> = { ...raw };
@@ -213,8 +313,30 @@ export function compact(messages: readonly unknown[], options: CompactOptions = 
   const budgetChars = Math.floor(budget * cpt);
   const textCap = Math.max(blockCap, budgetChars >> 1);
   const tailRoom = Math.floor(budgetChars * tailShare);
+  // Where each call sits, and for every start, the earliest call that a result
+  // from there on answers. Keeping a result whose call was cut breaks the chat.
+  const callAt = new Map<string, number>();
+  for (let i = head; i < n; i++) {
+    for (const b of msgs[i]!.blocks) if (b.kind === 'call' && b.id !== undefined && !callAt.has(b.id)) callAt.set(b.id, i);
+  }
+  const earliest = new Array<number>(n + 1).fill(Number.POSITIVE_INFINITY);
+  for (let i = n - 1; i >= head; i--) {
+    let e = earliest[i + 1]!;
+    for (const b of msgs[i]!.blocks) {
+      if (b.kind !== 'result' || b.id === undefined) continue;
+      const at = callAt.get(b.id);
+      if (at !== undefined && at < e) e = at;
+    }
+    earliest[i] = e;
+  }
   const validStart = (i: number): boolean => {
     const m = msgs[i]!;
+    if (earliest[i]! < i) return false;
+    // The Responses API refuses an item whose reasoning item was left out.
+    if (format === 'responses' && i > head) {
+      const prev = history[i - 1];
+      if (isObj(prev) && prev.type === 'reasoning') return false;
+    }
     if (m.role === 'assistant') return true;
     if (m.role !== 'user') return false;
     for (const b of m.blocks) if (b.kind === 'result') return false;
@@ -243,7 +365,7 @@ export function compact(messages: readonly unknown[], options: CompactOptions = 
   const turns = buildTurns(msgs, head, cut, human);
   const ledger = buildLedger(turns, stateTools);
   const tailRaw: unknown[] = [];
-  for (let i = cut; i < n; i++) tailRaw.push(shrinkMessage(history[i], msgs[i]!, blockCap, textCap));
+  for (let i = cut; i < n; i++) tailRaw.push(shrinkMessage(history[i], msgs[i]!, blockCap, textCap, format));
   const tailParts: string[] = [];
   let tailMedia = 0;
   for (const m of normalize(tailRaw, format)) {

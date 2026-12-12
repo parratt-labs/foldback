@@ -193,10 +193,10 @@ export function recall(
   return 'Give a ref from the digest (t12, m340 or m340.2) or a search query.';
 }
 
-const DESCRIPTION =
+export const DESCRIPTION =
   'Read back parts of this conversation that were compacted out of context. Pass `ref` with a ref from the digest (t12 for a whole turn, m340 for a message, m340.2 for one block) to read the original, or pass `query` to search everything that was cut. Use `offset` to continue reading a long block.';
 
-const SCHEMA = {
+export const SCHEMA = {
   type: 'object',
   properties: {
     ref: { type: 'string', description: 'A ref from the digest: t12, m340 or m340.2.' },
@@ -208,11 +208,16 @@ const SCHEMA = {
 
 /**
  * The tool definition to hand your model so it can call `recall`. Answer its
- * calls with `recall(archive, input)`.
+ * calls with `recall(archive, input)`. With the Vercel AI SDK, LangChain.js or
+ * the OpenAI Agents SDK, use the tool their foldback adapter gives you instead.
  */
 export function recallTool(format: Format = 'anthropic', name = 'recall'): Record<string, unknown> {
   if (format === 'openai') {
     return { type: 'function', function: { name, description: DESCRIPTION, parameters: SCHEMA } };
   }
+  if (format === 'responses') {
+    return { type: 'function', name, description: DESCRIPTION, parameters: SCHEMA, strict: false };
+  }
+  if (format === 'ai-sdk') return { name, description: DESCRIPTION, parameters: SCHEMA };
   return { name, description: DESCRIPTION, input_schema: SCHEMA };
 }

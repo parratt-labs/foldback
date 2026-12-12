@@ -35,42 +35,89 @@ That's 30% more right answers with DeepSeek and 25% more with Grok. foldback's v
 npm install foldback
 ```
 
+### In an agent framework
+
+foldback plugs into the Vercel AI SDK, LangChain and the OpenAI Agents SDK. Before each model call it folds the chat, puts the brief in front of the newest message, and gives the model a `recall` tool. Your own copy of the chat is never changed.
+
 ```ts
-import { compact, rebrief } from 'foldback';
+// Vercel AI SDK
+import { foldback } from 'foldback/ai-sdk';
 
-// When the chat gets too long, compact it.
-const { messages, archive } = compact(history, { budget: 8000 });
-// Send `messages` instead of `history`. Keep `archive`: it's the full history.
-
-// Then put a brief in front of every new message.
-const brief = rebrief(archive, userText, { maxTokens: 600, visible: messages });
-messages.push({ role: 'user', content: brief ? `${brief}\n\n${userText}` : userText });
+const fb = foldback({ window: 200_000 }); // the model's context window, in tokens
+const result = streamText({
+  model,
+  messages,
+  tools: { ...tools, recall: fb.recall },
+  prepareStep: fb.prepareStep,
+});
 ```
 
-`history` is the message array you already send, in Anthropic or OpenAI format. `budget` is the size you want back, in tokens. If the chat already fits, you get it back unchanged.
+```ts
+// LangChain
+import { createAgent } from 'langchain';
+import { foldback } from 'foldback/langchain';
 
-Use the brief. On its own, foldback's compacted chat scored below the AI summary in the test above. The brief is what puts it ahead: when a new message arrives, it finds the old lines that message is about and quotes them word for word, right before it. A summary can't do that, because it was written before anyone knew what would come next. The brief takes about 2 ms and comes back empty when nothing matches.
+const agent = createAgent({ model, tools, middleware: [foldback({ window: 400_000 })] });
+```
+
+```ts
+// OpenAI Agents SDK
+import { Agent } from '@openai/agents';
+import { foldback } from 'foldback/openai-agents';
+
+const fb = foldback({ window: 400_000 });
+const agent = new Agent({ name: 'coder', instructions, tools: [...tools, fb.recall] });
+const result = await fb.run(agent, input, { session }); // the SDK's run(), with folding
+```
+
+Nothing changes until the chat fills 70% of the window. Then the older part is folded and the request drops to about 40%. New messages build on that until it fills up again. In between, every request starts exactly like the one before it, so the provider's prompt cache keeps working.
+
+Tested with AI SDK 5, 6 and 7, LangChain 1, and the OpenAI Agents SDK from 0.10.
+
+### In your own loop
+
+```ts
+import { fold } from 'foldback';
+
+// before every model call, with the whole history
+const { messages, archive } = fold(history, { window: 200_000 });
+// send `messages`, and keep adding to `history`
+```
+
+`history` is the message array you already send: Anthropic, OpenAI Chat Completions, OpenAI Responses or AI SDK messages. The same history always folds the same way, so there's nothing to store between requests.
+
+Don't skip the brief. On its own, foldback's compacted chat scored below the AI summary in the test above. The brief is what puts it ahead: when a new message arrives, it finds the old lines that message is about and quotes them word for word, right before it. A summary can't do that, because it was written before anyone knew what would come next. `fold()` and the adapters add it for you. It takes about 2 ms and is left out when nothing matches.
 
 ### Let the model look things up
 
-Nothing foldback cuts is lost. Give the model the `recall` tool and it can open any earlier message or search the whole history.
+Nothing foldback cuts is lost. Give the model the `recall` tool and it can open any earlier message or search the whole history. The adapters add it for you.
 
 ```ts
 import { recall, recallTool } from 'foldback';
 
-const tools = [...yourTools, recallTool('anthropic')]; // or recallTool('openai')
+const tools = [...yourTools, recallTool('anthropic')]; // or 'openai', 'responses', 'ai-sdk'
 
 // when the model calls it
 const text = recall(archive, toolUse.input); // { ref: 't12' } or { query: 'rate limit' }
 ```
 
-### Compact again later
+### Fold by hand
 
-Pass the archive back in. foldback rebuilds from the original messages every time, so detail doesn't wear away after several compactions.
+`fold()` is `compact()` and `rebrief()` put together. Use those two to decide for yourself when to compact. `budget` is the size you want back, in tokens, and a chat that already fits comes back unchanged.
 
 ```ts
-const next = compact([...messages, ...newMessages], { budget: 8000, archive });
+import { compact, rebrief } from 'foldback';
+
+const { messages, archive } = compact(history, { budget: 80_000 });
+const brief = rebrief(archive, userText, { maxTokens: 600, visible: messages });
+messages.push({ role: 'user', content: brief ? `${brief}\n\n${userText}` : userText });
+
+// to compact again, pass the archive back: it rebuilds from the original messages,
+// so detail doesn't wear away after several compactions
+const next = compact([...messages, ...newMessages], { budget: 80_000, archive });
 ```
+
+If you only store the compacted chat, store the archive with it. `saveArchive(archive)` turns it into a string, images included, and `loadArchive(text)` brings it back.
 
 ### Claude Code transcripts
 
@@ -110,11 +157,20 @@ The best lines fill the space you give it. A quarter of that space goes to the n
 ## Options
 
 ```ts
+fold(history, {
+  window: 128_000,           // the model's context window, in tokens
+  trigger: 89_600,           // fold once the chat passes this (default 70% of window)
+  budget: 51_200,            // what a fold brings it down to (default 40% of window)
+  briefTokens: 600,          // longest brief; 0 leaves it out
+  briefPlacement: 'inside',  // or 'before': the brief as a message of its own
+  // and the compact() options below, apart from archive and force
+});
+
 compact(history, {
-  budget: 8000,              // tokens to send: the compacted part plus the kept messages
+  budget: 80_000,            // tokens to send: the compacted part plus the kept messages
   tailShare: 0.25,           // share of the budget for the newest messages
   countTokens: (text) => n,  // your tokenizer (default: characters / 4)
-  format: 'auto',            // or 'anthropic' | 'openai'
+  format: 'auto',            // or 'anthropic' | 'openai' | 'responses' | 'ai-sdk'
   archive,                   // from the last compact() call on this chat
   stateTools: /todo|plan|checklist/i, // tools whose latest call holds the plan
   humanText: (text) => text, // the part of a user message a person typed
@@ -125,7 +181,7 @@ compact(history, {
 });
 ```
 
-`compact` returns `{ messages, digest, archive, stats }`. Zero dependencies, Node 18 or newer.
+`fold` returns `{ messages, archive, compacted, tokens, sources }` and `compact` returns `{ messages, digest, archive, stats }`. The adapters take the same options as `fold`, except `format` and `briefPlacement`, which they set themselves. The core has zero dependencies and runs on Node 18 or newer. Each adapter uses the framework you already have installed.
 
 ## Limits
 

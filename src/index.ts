@@ -1,4 +1,7 @@
 export { compact } from './compact.js';
+export { fold } from './fold.js';
+export type { FoldOptions, FoldResult } from './fold.js';
+export { loadArchive, saveArchive } from './archive.js';
 export { recall, recallTool } from './recall.js';
 export { rebrief } from './brief.js';
 export type { BriefOptions } from './brief.js';
