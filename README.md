@@ -139,24 +139,6 @@ import { parseClaudeCode } from 'foldback/claude-code';
 const history = parseClaudeCode(readFileSync(transcriptPath, 'utf8'));
 ```
 
-## What the model sees
-
-The older part of the chat turns into one message like this (shortened):
-
-```text
-<foldback v="1" covered="117" tail="3">
-## Timeline
-[t9] USER: Request 9: please make handler_9 in mod_9.ts validate its input and keep the tests green.
-  ~ Reading mod_9.ts first to see how handler_9 is built.
-  > Read mod_9.ts [m69.0]
-  ~ The test for handler_9 fails on empty input, fixing the guard.
-  = Done with module 9: handler_9 now rejects empty input with ValidationError_9, and the tests for mod_9.ts pass.
-
-## Errors
-@t12 Bash npm test: Error: expected handler_12 to reject empty input (case 12) ×4 [m97.0] (later succeeded)
-</foldback>
-```
-
 Each request keeps its own words, with the tool calls and replies that mattered underneath. A tag like `[m69.0]` points at the original message, which `recall` can open.
 
 ## How it works
@@ -194,14 +176,6 @@ compact(history, {
 ```
 
 `fold` returns `{ messages, archive, compacted, tokens, sources }` and `compact` returns `{ messages, digest, archive, stats }`. The adapters take the same options as `fold`, except `format` and `briefPlacement`, which they set themselves. The core has zero dependencies and runs on Node 18 or newer. Each adapter uses the framework you already have installed.
-
-## Limits
-
-A summary can explain why something was decided. foldback can only keep what was actually said. `recall` only helps if the model calls it: in the live run Grok 4.3 mostly answered from the digest instead, so it missed a detail only `recall` could give. The brief works from the words of the new message, so a message like "carry on" gets no brief. Exact error messages are where it's weakest. And the test asked questions about the chat: nobody has yet run an agent to the end of a job from a foldback-compacted chat and compared.
-
-The full method and every table are in [RESULTS.md](https://github.com/parratt-labs/foldback/blob/main/RESULTS.md), including the first version of foldback, which lost.
-
-Related work: Lindenbauer et al., ["The Complexity Trap"](https://arxiv.org/abs/2508.21433) (2025), showed that dropping old tool output holds up against LLM summaries for coding agents.
 
 ## Licence
 
