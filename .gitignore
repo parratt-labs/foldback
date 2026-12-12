@@ -1,0 +1,7 @@
+node_modules
+dist
+.build
+bench/data
+bench/results
+*.log
+.DS_Store

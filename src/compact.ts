@@ -1,0 +1,287 @@
+import { buildLedger } from './ledger.js';
+import { defaultHumanText, detectFormat, isObj, normalize } from './normalize.js';
+import { DEFAULT_WEIGHTS, MARK, clip, renderDigest } from './render.js';
+import { estimateTokens } from './tokens.js';
+import { buildTurns } from './turns.js';
+import type { Archive, CompactOptions, CompactResult, Format, Msg, SectionWeights } from './types.js';
+
+const DEFAULT_STATE_TOOLS = /todo|plan|checklist/i;
+/** What one image, document or audio clip is assumed to cost. */
+const MEDIA_TOKENS = 1000;
+
+interface Found {
+  index: number;
+  covered: number;
+  tail: number;
+  text: string;
+}
+
+function firstText(m: unknown): string {
+  if (!isObj(m)) return '';
+  const c = m.content;
+  if (typeof c === 'string') return c;
+  if (Array.isArray(c) && isObj(c[0]) && typeof c[0].text === 'string') return c[0].text;
+  return '';
+}
+
+/** Find the digest a previous `compact` call left in the conversation. */
+function findDigest(messages: readonly unknown[]): Found | undefined {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (!isObj(m) || m.role !== 'user') continue;
+    const text = firstText(m);
+    if (!text.startsWith(MARK)) continue;
+    const mm = /^<foldback v="1" covered="(\d+)" tail="(\d+)">/.exec(text);
+    if (mm !== null) return { index: i, covered: Number(mm[1]), tail: Number(mm[2]), text };
+  }
+  return undefined;
+}
+
+function digestBody(text: string): string {
+  const nl = text.indexOf('\n');
+  let body = nl === -1 ? '' : text.slice(nl + 1);
+  if (body.endsWith('</foldback>')) body = body.slice(0, -'</foldback>'.length);
+  return body.trim();
+}
+
+function shrinkValue(v: unknown, cap: number, ref: string): unknown {
+  if (typeof v === 'string') return v.length > cap ? clip(v, cap, ref) : v;
+  if (Array.isArray(v)) return v.map((x) => shrinkValue(x, cap, ref));
+  if (isObj(v)) {
+    const o: Record<string, unknown> = {};
+    for (const k of Object.keys(v)) o[k] = shrinkValue(v[k], cap, ref);
+    return o;
+  }
+  return v;
+}
+
+/**
+ * A copy of a kept message with oversized tool inputs, tool results and texts
+ * clipped. Messages with nothing oversized are returned as they are, and
+ * thinking blocks are never touched.
+ */
+function shrinkMessage(raw: unknown, m: Msg, blockCap: number, textCap: number): unknown {
+  let over = false;
+  for (const b of m.blocks) {
+    if ((b.kind === 'call' || b.kind === 'result') && b.text.length > blockCap) over = true;
+    else if (b.kind === 'text' && b.text.length > textCap) over = true;
+    if (over) break;
+  }
+  if (!over || !isObj(raw)) return raw;
+  const ref = (bi: number): string => `m${m.index}.${bi}`;
+  if (m.role === 'tool') return { ...raw, content: clip(m.blocks[0]!.text, blockCap, ref(0)) };
+
+  const copy: Record<string, unknown> = { ...raw };
+  const content = raw.content;
+  if (typeof content === 'string') {
+    if (content.length > textCap) copy.content = clip(content, textCap, ref(0));
+  } else if (Array.isArray(content)) {
+    copy.content = content.map((b: unknown, bi: number) => {
+      const nb = m.blocks[bi];
+      if (!isObj(b) || nb === undefined) return b;
+      if (nb.kind === 'result' && nb.text.length > blockCap) {
+        return { ...b, content: clip(nb.text, blockCap, ref(bi)) };
+      }
+      if (nb.kind === 'call' && nb.text.length > blockCap) {
+        return { ...b, input: shrinkValue(b.input, blockCap >> 1, ref(bi)) };
+      }
+      if (nb.kind === 'text' && nb.text.length > textCap && typeof b.text === 'string') {
+        return { ...b, text: clip(b.text, textCap, ref(bi)) };
+      }
+      return b;
+    });
+  }
+  if (Array.isArray(raw.tool_calls)) {
+    const first = m.blocks.length - raw.tool_calls.length - (isObj(raw.function_call) ? 1 : 0);
+    copy.tool_calls = raw.tool_calls.map((tc: unknown, k: number) => {
+      const nb = m.blocks[first + k];
+      if (!isObj(tc) || !isObj(tc.function) || nb === undefined || nb.kind !== 'call') return tc;
+      if (nb.text.length <= blockCap || !isObj(nb.input)) return tc;
+      const args = JSON.stringify(shrinkValue(nb.input, blockCap >> 1, ref(first + k)));
+      return { ...tc, function: { ...tc.function, arguments: args } };
+    });
+  }
+  return copy;
+}
+
+function tailCost(m: Msg, blockCap: number, textCap: number): number {
+  let c = 8;
+  for (const b of m.blocks) {
+    if (b.kind === 'call' || b.kind === 'result') c += Math.min(b.text.length, blockCap);
+    else if (b.kind === 'text') c += Math.min(b.text.length, textCap);
+    else if (b.kind === 'media') c += MEDIA_TOKENS * 4;
+    else c += b.text.length;
+  }
+  return c;
+}
+
+/** Characters per token for a custom counter, measured on a spread of the conversation's own text. */
+function calibrate(msgs: readonly Msg[], head: number, count: (text: string) => number): number {
+  const step = Math.max(1, Math.floor((msgs.length - head) / 48));
+  const parts: string[] = [];
+  for (let i = head; i < msgs.length; i += step) {
+    for (const b of msgs[i]!.blocks) {
+      if (b.text.length > 0) {
+        parts.push(b.text.slice(0, 400));
+        break;
+      }
+    }
+  }
+  const sample = parts.join('\n');
+  if (sample.length === 0) return 4;
+  const cpt = sample.length / Math.max(1, count(sample));
+  return Math.min(10, Math.max(1, cpt));
+}
+
+/**
+ * Compact a conversation by rule. No model is called, and the same input
+ * always gives the same output.
+ *
+ * The result is the system messages, then one user message holding a digest of
+ * everything older, then the most recent messages word for word. Everything
+ * that was cut stays in `result.archive`, where `recall` can read it back.
+ *
+ * Pass the whole history each time, or pass the compacted messages plus the
+ * archive from the previous call. Either way the digest is rebuilt from the
+ * original messages, never from an older digest.
+ */
+export function compact(messages: readonly unknown[], options: CompactOptions = {}): CompactResult {
+  const budget = Math.max(64, Math.floor(options.budget ?? 8000));
+  const tailShare = Math.min(0.9, Math.max(0, options.tailShare ?? 0.25));
+  const count = options.countTokens ?? estimateTokens;
+  const baseHuman = options.humanText ?? defaultHumanText;
+  const human = (t: string): string => (t.startsWith(MARK) ? '' : baseHuman(t));
+  const weights: SectionWeights = { ...DEFAULT_WEIGHTS, ...options.weights };
+  const blockCap = Math.max(200, Math.floor(options.tailBlockChars ?? 2000));
+  const recallTool = options.recallToolName === undefined ? 'recall' : options.recallToolName;
+  const st = options.stateTools ?? DEFAULT_STATE_TOOLS;
+  const stateTools = st.global || st.sticky ? new RegExp(st.source, st.flags.replace(/[gy]/g, '')) : st;
+
+  // 1. The full history: the archive plus whatever arrived since the last digest.
+  const found = findDigest(messages);
+  let history: unknown[];
+  let carried = '';
+  if (found !== undefined && options.archive !== undefined && options.archive.messages.length === found.covered) {
+    history = options.archive.messages.concat(messages.slice(found.index + 1 + found.tail));
+  } else {
+    history = messages.slice();
+    if (found !== undefined) carried = digestBody(found.text);
+  }
+  const format: Format =
+    options.format !== undefined && options.format !== 'auto'
+      ? options.format
+      : (options.archive?.format ?? detectFormat(history));
+  const msgs = normalize(history, format);
+  const archive: Archive = { v: 1, format, messages: history };
+  const n = msgs.length;
+
+  // 2. Sizes.
+  let head = 0;
+  while (head < n && msgs[head]!.role === 'system') head++;
+  let inputChars = 0;
+  let media = 0;
+  for (let i = head; i < n; i++) {
+    for (const b of msgs[i]!.blocks) {
+      inputChars += b.text.length;
+      if (b.kind === 'media') media++;
+    }
+  }
+  const cpt = options.countTokens !== undefined ? calibrate(msgs, head, count) : 4;
+  const inputTokens = Math.ceil(inputChars / 4) + media * MEDIA_TOKENS;
+  const fits = Math.ceil(inputChars / cpt) + media * MEDIA_TOKENS <= budget;
+  if (fits && options.force !== true) {
+    return {
+      messages: history.slice(),
+      digest: '',
+      archive,
+      stats: {
+        compacted: false,
+        messages: n,
+        tailMessages: n - head,
+        turns: 0,
+        inputChars,
+        inputTokens,
+        outputTokens: Math.ceil(inputChars / cpt) + media * MEDIA_TOKENS,
+        digestTokens: 0,
+      },
+    };
+  }
+
+  // 3. The recent messages kept word for word. A cut is only allowed where the
+  //    kept part starts cleanly: never on a tool result whose call was cut.
+  const budgetChars = Math.floor(budget * cpt);
+  const textCap = Math.max(blockCap, budgetChars >> 1);
+  const tailRoom = Math.floor(budgetChars * tailShare);
+  const validStart = (i: number): boolean => {
+    const m = msgs[i]!;
+    if (m.role === 'assistant') return true;
+    if (m.role !== 'user') return false;
+    for (const b of m.blocks) if (b.kind === 'result') return false;
+    return true;
+  };
+  let cut = n;
+  let acc = 0;
+  for (let i = n - 1; i >= head; i--) {
+    acc += tailCost(msgs[i]!, blockCap, textCap);
+    if (acc > tailRoom) break;
+    if (validStart(i)) cut = i;
+  }
+  if (n > head) {
+    // A request still waiting for its reply, a tool result still waiting to be
+    // read, and a tool call still waiting for its result are always kept.
+    const last = msgs[n - 1]!;
+    const waiting = last.role !== 'assistant' || last.blocks.some((b) => b.kind === 'call');
+    if (waiting) {
+      let s = n - 1;
+      while (s > head && !validStart(s)) s--;
+      if (validStart(s) && s < cut) cut = s;
+    }
+  }
+
+  // 4. The digest of everything before the cut.
+  const turns = buildTurns(msgs, head, cut, human);
+  const ledger = buildLedger(turns, stateTools);
+  const tailRaw: unknown[] = [];
+  for (let i = cut; i < n; i++) tailRaw.push(shrinkMessage(history[i], msgs[i]!, blockCap, textCap));
+  const tailParts: string[] = [];
+  let tailMedia = 0;
+  for (const m of normalize(tailRaw, format)) {
+    for (const b of m.blocks) {
+      if (b.kind === 'media') tailMedia++;
+      else if (b.text.length > 0) tailParts.push(b.text);
+    }
+  }
+  const tailTokens = (tailParts.length > 0 ? count(tailParts.join('\n')) : 0) + tailMedia * MEDIA_TOKENS;
+
+  const floorChars = Math.floor(budgetChars * 0.25);
+  let chars = Math.max(floorChars, budgetChars - Math.ceil(tailTokens * cpt));
+  let digest = '';
+  let digestTokens = 0;
+  for (let round = 0; round < 4; round++) {
+    digest = renderDigest({ turns, ledger, chars, weights, covered: n, tail: n - cut, recallTool, carried });
+    digestTokens = count(digest);
+    const target = Math.max(budget - tailTokens, Math.floor(budget * 0.25));
+    if (digestTokens <= target) break;
+    chars = Math.floor(chars * (target / digestTokens) * 0.97);
+  }
+
+  // 5. Assemble.
+  const out: unknown[] = history.slice(0, head);
+  out.push({ role: 'user', content: digest });
+  for (const m of tailRaw) out.push(m);
+  return {
+    messages: out,
+    digest,
+    archive,
+    stats: {
+      compacted: true,
+      messages: n,
+      tailMessages: n - cut,
+      turns: turns.length,
+      inputChars,
+      inputTokens,
+      outputTokens: digestTokens + tailTokens,
+      digestTokens,
+    },
+  };
+}

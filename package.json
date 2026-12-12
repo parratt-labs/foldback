@@ -1,0 +1,51 @@
+{
+  "name": "foldback",
+  "version": "0.1.0",
+  "description": "Instant, deterministic compaction for AI chat histories. Pure rules, no model calls, and everything it cuts stays recoverable.",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./claude-code": {
+      "types": "./dist/claude-code.d.ts",
+      "default": "./dist/claude-code.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "sideEffects": false,
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "build:dev": "tsc -p tsconfig.dev.json",
+    "test": "npm run build:dev && node --test .build/test/",
+    "bench": "npm run build:dev && node --max-old-space-size=8192 .build/bench/head-to-head.js",
+    "bench:public": "npm run build:dev && node .build/bench/fetch-public.js && node .build/bench/head-to-head.js --root bench/data/public",
+    "prepublishOnly": "npm run build && npm test"
+  },
+  "keywords": [
+    "llm",
+    "agents",
+    "context",
+    "compaction",
+    "context-window",
+    "context-engineering",
+    "anthropic",
+    "openai",
+    "deterministic"
+  ],
+  "license": "MIT",
+  "devDependencies": {
+    "@types/node": "^18.19.0",
+    "typescript": "^5.6.0"
+  }
+}
