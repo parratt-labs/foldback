@@ -48,6 +48,14 @@
     "deterministic"
   ],
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/kyleparratt-98/foldback.git"
+  },
+  "homepage": "https://github.com/kyleparratt-98/foldback#readme",
+  "bugs": {
+    "url": "https://github.com/kyleparratt-98/foldback/issues"
+  },
   "devDependencies": {
     "@types/node": "^18.19.0",
     "typescript": "^5.6.0"
