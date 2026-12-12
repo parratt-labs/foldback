@@ -68,11 +68,11 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/kyleparratt-98/foldback.git"
+    "url": "git+https://github.com/parratt-labs/foldback.git"
   },
-  "homepage": "https://github.com/kyleparratt-98/foldback#readme",
+  "homepage": "https://github.com/parratt-labs/foldback#readme",
   "bugs": {
-    "url": "https://github.com/kyleparratt-98/foldback/issues"
+    "url": "https://github.com/parratt-labs/foldback/issues"
   },
   "peerDependencies": {
     "@langchain/core": ">=1.1.0",

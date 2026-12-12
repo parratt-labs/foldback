@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="https://raw.githubusercontent.com/kyleparratt-98/foldback/main/docs/banner.png" width="840" alt="foldback. Instant chat compaction. No AI call. Remembers up to 30% more.">
+  <img src="https://raw.githubusercontent.com/parratt-labs/foldback/main/docs/banner.png" width="840" alt="foldback. Instant chat compaction. No AI call. Remembers up to 30% more.">
 </p>
 
 <p align="center">
@@ -15,11 +15,11 @@
   <img alt="zero dependencies" src="https://img.shields.io/badge/dependencies-0-1f5eff?style=flat-square&amp;labelColor=eef2ff&amp;color=1f5eff">
   <img alt="TypeScript types included" src="https://img.shields.io/badge/types-TypeScript-1f5eff?style=flat-square&amp;labelColor=eef2ff&amp;color=1f5eff">
   <img alt="Node 18 or newer" src="https://img.shields.io/badge/node-18%2B-1f5eff?style=flat-square&amp;labelColor=eef2ff&amp;color=1f5eff">
-  <a href="https://github.com/kyleparratt-98/foldback/blob/main/LICENSE"><img alt="MIT licence" src="https://img.shields.io/badge/licence-MIT-1f5eff?style=flat-square&amp;labelColor=eef2ff&amp;color=1f5eff"></a>
+  <a href="https://github.com/parratt-labs/foldback/blob/main/LICENSE"><img alt="MIT licence" src="https://img.shields.io/badge/licence-MIT-1f5eff?style=flat-square&amp;labelColor=eef2ff&amp;color=1f5eff"></a>
 </p>
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/kyleparratt-98/foldback/main/docs/numbers.png" width="840" alt="foldback compacts a long chat in 0.1 s, where an AI summary takes 153 s. No model call. Up to 30% more right answers than an AI-written summary. Nothing is deleted: recall reads back any line it folded.">
+  <img src="https://raw.githubusercontent.com/parratt-labs/foldback/main/docs/numbers.png" width="840" alt="foldback compacts a long chat in 0.1 s, where an AI summary takes 153 s. No model call. Up to 30% more right answers than an AI-written summary. Nothing is deleted: recall reads back any line it folded.">
 </p>
 
 Long AI chats run out of room. The usual fix is the one Claude Code uses: it sends the whole conversation to the model and waits for a summary. On a long coding session that takes about two and a half minutes, and the summary still drops things you needed.
@@ -29,13 +29,13 @@ foldback does the same job with plain code. There's no model call, so it takes a
 ## Results
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/kyleparratt-98/foldback/main/docs/results-speed.png" width="840" alt="Time to compact a long coding chat, median of 150 real compactions: Claude Code's compaction takes 153 seconds, foldback takes 0.1 seconds, with no model call.">
+  <img src="https://raw.githubusercontent.com/parratt-labs/foldback/main/docs/results-speed.png" width="840" alt="Time to compact a long coding chat, median of 150 real compactions: Claude Code's compaction takes 153 seconds, foldback takes 0.1 seconds, with no model call.">
 </p>
 
 Speed only matters if the important stuff survives, so we tested that too. We took coding sessions that other people have published, ones foldback was never tuned on, and squashed the older part of each. Then DeepSeek and Grok answered 169 questions that only the squashed part could answer, like "which file did we change?" or "what was the error?".
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/kyleparratt-98/foldback/main/docs/results-answers.png" width="840" alt="Questions answered right, 169 questions on public coding sessions. DeepSeek: foldback 67%, AI-written summary 52%. Grok: foldback 56%, AI-written summary 44%.">
+  <img src="https://raw.githubusercontent.com/parratt-labs/foldback/main/docs/results-answers.png" width="840" alt="Questions answered right, 169 questions on public coding sessions. DeepSeek: foldback 67%, AI-written summary 52%. Grok: foldback 56%, AI-written summary 44%.">
 </p>
 
 That's 30% more right answers with DeepSeek and 25% more with Grok. foldback's version was never bigger than the summary it was up against.
@@ -199,7 +199,7 @@ compact(history, {
 
 A summary can explain why something was decided. foldback can only keep what was actually said. `recall` only helps if the model calls it: in the live run Grok 4.3 mostly answered from the digest instead, so it missed a detail only `recall` could give. The brief works from the words of the new message, so a message like "carry on" gets no brief. Exact error messages are where it's weakest. And the test asked questions about the chat: nobody has yet run an agent to the end of a job from a foldback-compacted chat and compared.
 
-The full method and every table are in [RESULTS.md](https://github.com/kyleparratt-98/foldback/blob/main/RESULTS.md), including the first version of foldback, which lost.
+The full method and every table are in [RESULTS.md](https://github.com/parratt-labs/foldback/blob/main/RESULTS.md), including the first version of foldback, which lost.
 
 Related work: Lindenbauer et al., ["The Complexity Trap"](https://arxiv.org/abs/2508.21433) (2025), showed that dropping old tool output holds up against LLM summaries for coding agents.
 
