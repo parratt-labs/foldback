@@ -56,12 +56,14 @@ const LIMIT = num('limit', Infinity);
 const OUT = arg('out') ?? join('bench', 'results', 'live.json');
 const CACHE = arg('cache') ?? join('bench', 'data', 'live-cache');
 /** Questions for a recorded case are written from at most this much of the text before the compaction. */
-/** Which versions to run: --arms llm,foldback,brief,llm1,next (default: all). */
-const RUN = new Set((arg('arms') ?? 'full,llm,foldback,brief,llm1,recall,tail,none,next').split(',').map((x) => x.trim()));
+/** Which versions to run: --arms llm,foldback,brief,llm1 (default: all but next, the next-step test, which gave no signal). */
+const RUN = new Set((arg('arms') ?? 'full,llm,foldback,brief,llm1,recall,tail,none').split(',').map((x) => x.trim()));
 /** The share of the size given to the brief written for each question; the digest gets the rest. */
 const BRIEF_SHARE = num('brief-share', 0.4);
 /** Stop sending new requests once this much has been spent in this run (cached replies cost nothing). */
 const MAX_USD = num('max-usd', Infinity);
+/** --offline: send nothing. Replies already on disk are used; what is missing is counted and reported. */
+const OFFLINE = args.includes('--offline');
 const SOURCE_TOKENS = 160_000;
 const CHUNK_TOKENS = 80_000;
 const RECALL_ROUNDS = 8;
@@ -99,6 +101,19 @@ const JUDGE: Provider =
   grok !== undefined ? { ...grok, model: process.env.XAI_JUDGE_MODEL ?? 'grok-4.20-0309-non-reasoning' } : deepseek!;
 
 const spend: Record<string, { calls: number; cached: number; input: number; inputCached: number; output: number; usd: number }> = {};
+/**
+ * Dollars per million tokens, as measured on each provider in December 2026 and rounded up. They price a request
+ * before it is sent, and a DeepSeek reply after it (xAI reports what each reply cost).
+ */
+const PRICE: Record<string, { input: number; cached: number; output: number }> = {
+  grok: { input: 1.3, cached: 0.25, output: 2.6 },
+  deepseek: { input: 0.15, cached: 0.03, output: 0.45 },
+};
+/** Dollars spent on replies that came back, and dollars held for requests still in flight. */
+let paid = 0;
+let held = 0;
+/** With --offline: the requests that would have been sent, by provider and model. */
+const unsent: Record<string, { calls: number; chars: number }> = {};
 const running: Record<string, number> = {};
 const waiting: Record<string, (() => void)[]> = {};
 
@@ -138,14 +153,20 @@ async function chat(
     tally.cached++;
     return JSON.parse(readFileSync(file, 'utf8')) as Reply;
   }
-  // xAI reports what each reply cost; DeepSeek does not, so its share is estimated from tokens, on the high side
-  let spent = 0;
-  for (const name of Object.keys(spend)) {
-    const t = spend[name]!;
-    spent += t.usd > 0 ? t.usd : (t.input * 0.6 + t.output * 2.5) / 1e6;
+  const size = JSON.stringify(messages).length;
+  if (OFFLINE) {
+    const m = (unsent[`${p.name} ${p.model}`] ??= { calls: 0, chars: 0 });
+    m.calls++;
+    m.chars += size;
+    throw new Error('offline: this reply is not in the cache');
   }
-  if (spent >= MAX_USD) throw new Error(`spend cap of $${MAX_USD} reached`);
+  const price = PRICE[p.name] ?? PRICE.grok!;
+  // the most this request can cost, held against the cap while it is in flight
+  const hold = ((size / 3.5) * price.input + Math.min(opts.maxTokens, 2000) * price.output) / 1e6;
   return slot(p, async () => {
+    if (paid + held + hold > MAX_USD) throw new Error(`spend cap of $${MAX_USD} reached`);
+    held += hold;
+    try {
     let lastError = '';
     for (let attempt = 0; attempt < 4; attempt++) {
       const t0 = performance.now();
@@ -190,7 +211,13 @@ async function chat(
         tally.input += Number(usage.prompt_tokens ?? 0);
         tally.inputCached += Number(usage.prompt_cache_hit_tokens ?? details.cached_tokens ?? 0);
         tally.output += Number(usage.completion_tokens ?? 0);
-        tally.usd += Number(usage.cost_in_usd_ticks ?? 0) / 1e10;
+        const hit = Number(usage.prompt_cache_hit_tokens ?? details.cached_tokens ?? 0);
+        const cost =
+          usage.cost_in_usd_ticks !== undefined
+            ? Number(usage.cost_in_usd_ticks) / 1e10
+            : ((Number(usage.prompt_tokens ?? 0) - hit) * price.input + hit * price.cached + Number(usage.completion_tokens ?? 0) * price.output) / 1e6;
+        tally.usd += cost;
+        paid += cost;
         const reply: Reply = { message, usage, ms: performance.now() - t0 };
         mkdirSync(CACHE, { recursive: true });
         writeFileSync(file, JSON.stringify(reply));
@@ -201,6 +228,9 @@ async function chat(
       }
     }
     throw new Error(`${p.name} ${p.model}: ${lastError}`);
+    } finally {
+      held -= hold;
+    }
   });
 }
 
@@ -464,26 +494,59 @@ function plainGrade(reference: string, answer: string): boolean | undefined {
   return undefined;
 }
 
-async function judge(qs: Question[], answers: string[]): Promise<boolean[]> {
-  const grades: (boolean | undefined)[] = qs.map((q, i) => plainGrade(q.a, answers[i]!));
-  const open = grades.map((g, i) => (g === undefined ? i : -1)).filter((i) => i !== -1);
-  if (open.length > 0) {
-    const items = open.map((i, k) => ({ n: k + 1, question: qs[i]!.q, reference: qs[i]!.a, answer: answers[i] }));
-    const { data } = await askJson(
-      JUDGE,
-      `${JSON.stringify(items, null, 1)}\n\n` +
-        `Mark each answer against its reference. An answer is correct only if it states the same specific fact as the reference: the same file, name, command, number or decision. ` +
-        `Extra detail does not matter. An answer that is vague, partial or different is incorrect.\n\n` +
-        `Return only JSON: {"grades":[{"n":1,"correct":true or false}, ...]} with one entry for each of the ${items.length} items.`,
-      4000,
+/** Answers the judge sent no mark back for. They count as wrong. */
+let unmarked = 0;
+
+/**
+ * Marks a case. The answers of every reader and every version to one question
+ * go to the judge in a single request, each distinct answer once and with no
+ * version names, so the same answer always gets the same mark.
+ */
+async function markCase(out: CaseResult): Promise<void> {
+  const cells: ArmResult[] = [];
+  for (const arms of Object.values(out.arms)) for (const x of Object.values(arms)) if (x.error === undefined) cells.push(x);
+  if (cells.length === 0) return;
+  try {
+    const marks = await Promise.all(
+      out.questions.map(async (q, i) => {
+        const mark = new Map<string, boolean>();
+        const open = new Map<string, string>();
+        for (const x of cells) {
+          const answer = x.answers[i] ?? 'unknown';
+          const key = loose(answer);
+          if (mark.has(key) || open.has(key)) continue;
+          const plain = plainGrade(q.a, answer);
+          if (plain === undefined) open.set(key, answer);
+          else mark.set(key, plain);
+        }
+        if (open.size === 0) return mark;
+        const keys = [...open.keys()].sort();
+        const items = keys.map((k, n) => ({ n: n + 1, answer: open.get(k) }));
+        const { data } = await askJson(
+          JUDGE,
+          `Question: ${q.q}\nReference answer: ${q.a}\n\nAnswers to mark:\n${JSON.stringify(items, null, 1)}\n\n` +
+            `Mark each answer against the reference. An answer is correct only if it states the same specific fact as the reference: the same file, name, command, number or decision. ` +
+            `Extra detail does not matter. An answer that is vague, partial or different is incorrect.\n\n` +
+            `Return only JSON: {"grades":[{"n":1,"correct":true or false}, ...]} with one entry for each of the ${items.length} answers.`,
+          2000,
+        );
+        for (const g of Array.isArray(data.grades) ? data.grades : []) {
+          if (!isObj(g)) continue;
+          const k = keys[Number(g.n) - 1];
+          if (k !== undefined) mark.set(k, g.correct === true || g.correct === 'true');
+        }
+        for (const k of keys) {
+          if (mark.has(k)) continue;
+          unmarked++;
+          mark.set(k, false);
+        }
+        return mark;
+      }),
     );
-    for (const g of Array.isArray(data.grades) ? data.grades : []) {
-      if (!isObj(g)) continue;
-      const i = open[Number(g.n) - 1];
-      if (i !== undefined) grades[i] = g.correct === true || g.correct === 'true';
-    }
+    for (const x of cells) x.grades = out.questions.map((_, i) => marks[i]!.get(loose(x.answers[i] ?? 'unknown')) === true);
+  } catch (e) {
+    for (const x of cells) x.error = `not marked: ${String(e).slice(0, 200)}`;
   }
-  return grades.map((g) => g === true);
 }
 
 /** A check that needs no model: every specific token of the reference appears in the answer. `undefined` when the reference has none. */
@@ -551,7 +614,7 @@ async function runCase(c: Case): Promise<CaseResult> {
       const scored = async (context: string, answers: string[], extra: Partial<ArmResult> = {}): Promise<ArmResult> => ({
         chars: context.length,
         answers,
-        grades: await judge(questions, answers),
+        grades: [], // filled by markCase once every version has answered
         rule: questions.map((q, i) => ruleCheck(q.a, answers[i]!)),
         ...extra,
       });
@@ -678,6 +741,7 @@ async function runCase(c: Case): Promise<CaseResult> {
       await Promise.all(work);
     }),
   );
+  await markCase(out);
   return out;
 }
 
@@ -876,7 +940,7 @@ async function main(): Promise<void> {
     `${cases.filter((c) => c.kind === 'window').length} windows and ${cases.filter((c) => c.kind === 'recorded').length} recorded compactions; ` +
       `readers: ${READERS.map((p) => `${p.name} ${p.model}`).join(', ')}; questions by ${WRITER.model}; judge ${JUDGE.model}`,
   );
-  const before = await deepseekBalance();
+  const before = OFFLINE ? undefined : await deepseekBalance();
   const started = performance.now();
   let done = 0;
   const results = await Promise.all(
@@ -887,10 +951,11 @@ async function main(): Promise<void> {
     }),
   );
   const summary = report(results);
-  const after = await deepseekBalance();
+  const after = OFFLINE ? undefined : await deepseekBalance();
   const cost: Obj = { ...spend };
   if (before !== undefined && after !== undefined) cost.deepseekBalanceUsed = Number((before - after).toFixed(2));
-  console.log(`\nreplies without exactly one answer per question: ${miscounted}`);
+  console.log(`\nreplies without exactly one answer per question: ${miscounted}; answers the judge sent no mark for (counted wrong): ${unmarked}`);
+  if (OFFLINE) console.log(`not in the cache, so not sent: ${JSON.stringify(unsent)}`);
   console.log(`spend: ${JSON.stringify(cost)}`);
   mkdirSync(dirname(OUT), { recursive: true });
   writeFileSync(
