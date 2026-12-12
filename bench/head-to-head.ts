@@ -26,10 +26,12 @@
  *   --sweep FILE     compare several settings in one pass (a JSON list of { name, tune?, options? })
  *   --tail-share X, --tail-block N, --weights JSON, --tune JSON   override one setting
  *   --dump DIR       write each digest next to the LLM's summary, to read side by side
+ *   --cases DIR      write each case as JSON (history, the LLM's summary, the messages it kept), for bench/live.ts
  *
- * Only aggregate numbers are printed or written, with one exception: --dump
- * writes conversation text to the folder you name. Nothing is sent anywhere.
+ * Only aggregate numbers are printed or written, with two exceptions: --dump
+ * and --cases write conversation text to the folder you name. Nothing is sent anywhere.
  */
+import { createHash } from 'node:crypto';
 import { createReadStream, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -86,6 +88,9 @@ interface SweepCase {
 const sweepCases: SweepCase[][] = (SWEEP ?? []).map(() => []);
 /** Write each digest next to the LLM's summary for reading side by side. The files hold transcript text: keep them private. */
 const DUMP = arg('dump');
+/** --cases DIR: write each case (history, the LLM's summary, the messages it kept) as JSON, for bench/live.ts. */
+const CASES = arg('cases');
+const lastCut = new Map<number, number>();
 /** Also report which parts of the history the LLM's summaries drew their words from. */
 const SOURCES = args.includes('--sources');
 
@@ -546,6 +551,12 @@ if (WEIGHTS !== undefined) options.weights = WEIGHTS;
 
 const results: CaseResult[] = [];
 const skipped = { noHistory: 0, noSummary: 0 };
+/**
+ * A session resumed from an earlier point starts a new file with a copy of the
+ * same compaction. Each compaction is counted once, the first time it is met.
+ */
+const seenSummaries = new Set<string>();
+let repeats = 0;
 
 function finish(c: OpenCase, chain: Chain): void {
   if (c.summary.length === 0) {
@@ -557,6 +568,12 @@ function finish(c: OpenCase, chain: Chain): void {
     skipped.noHistory++;
     return;
   }
+  const sameAs = createHash('sha256').update(c.summary).digest('hex');
+  if (seenSummaries.has(sameAs)) {
+    repeats++;
+    return;
+  }
+  seenSummaries.add(sameAs);
   const preserved: Obj[] = [];
   for (const u of c.preservedUuids) {
     const i = chain.uuidIndex.get(u);
@@ -566,6 +583,24 @@ function finish(c: OpenCase, chain: Chain): void {
   const llmText = c.summary + '\n' + preservedText;
   const budget = Math.ceil(c.summary.length / 4) + Math.ceil(preservedText.length / 4);
 
+  if (CASES !== undefined) {
+    mkdirSync(CASES, { recursive: true });
+    // a file that branches off an earlier point of the conversation has no earlier cut of its own
+    const before = lastCut.get(chain.id) ?? 0;
+    const prev = before < c.historyCount ? before : 0;
+    writeFileSync(
+      join(CASES, `c${chain.id}-k${chain.compactions}.json`),
+      JSON.stringify({
+        history,
+        summary: c.summary,
+        kept: preserved.map((r) => r.message),
+        // where the part this compaction itself had to compress begins
+        segmentStart: fromClaudeCode(chain.records.slice(0, prev)).length,
+        llmMs: c.llmMs,
+      }),
+    );
+  }
+  lastCut.set(chain.id, c.historyCount);
   if (SOURCES) trackSources(history, c.summary);
   const t0 = performance.now();
   const r = compact(history, { ...options, budget });
@@ -1044,7 +1079,7 @@ async function main(): Promise<void> {
   }
   if (!QUIET) {
     console.error(
-      `skipped: ${skipped.noHistory} with no earlier history on disk, ${skipped.noSummary} with no summary recorded, ${lost} continuation files that could not be placed`,
+      `skipped: ${skipped.noHistory} with no earlier history on disk, ${skipped.noSummary} with no summary recorded, ${lost} continuation files that could not be placed, ${repeats} repeats of a compaction already counted`,
     );
   }
 
@@ -1054,6 +1089,7 @@ async function main(): Promise<void> {
     sessionFiles: files.length,
     conversations: chosen.length,
     skipped,
+    repeatsLeftOut: repeats,
     all: summarise('all', results),
     first: summarise('first compaction of a conversation', results.filter((r) => r.first)),
     later: summarise('later compactions', results.filter((r) => !r.first)),

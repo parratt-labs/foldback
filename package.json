@@ -30,7 +30,8 @@
     "test": "npm run build:dev && node --test .build/test/",
     "bench": "npm run build:dev && node --max-old-space-size=8192 .build/bench/head-to-head.js",
     "bench:public": "npm run build:dev && node .build/bench/fetch-public.js && node .build/bench/head-to-head.js --root bench/data/public",
-    "prepublishOnly": "npm run build && npm test"
+    "prepublishOnly": "npm run build && npm test",
+    "bench:live": "npm run build:dev && node .build/bench/fetch-public.js && node .build/bench/head-to-head.js --root bench/data/public --quiet --cases bench/data/cases && node .build/bench/live.js"
   },
   "keywords": [
     "llm",

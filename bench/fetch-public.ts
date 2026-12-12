@@ -1,8 +1,9 @@
 /**
  * Downloads the public Claude Code transcripts the benchmark can be rerun on:
  * four session files (about 21 MB) from the MIT-licensed dataset
- * crispwisp/wisp-claude-code-sessions on Hugging Face. They record six
- * compactions. Files already on disk are not fetched again.
+ * crispwisp/wisp-claude-code-sessions on Hugging Face. They record five
+ * compactions, one of which is continued in two files, which makes six cases.
+ * Files already on disk are not fetched again.
  *
  *   node .build/bench/fetch-public.js [target folder]
  */

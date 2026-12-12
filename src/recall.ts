@@ -63,41 +63,63 @@ function renderPieces(title: string, pieces: readonly Piece[], maxChars: number)
   return out.join('\n');
 }
 
+/** How far around a rare word the search looks for the other words of the query. */
+const NEAR = 300;
+
 function search(v: View, query: string, maxChars: number): string {
   const q = query.toLowerCase().trim();
   const terms = [...new Set(q.split(/[\s,;:!?"'`()[\]{}<>]+/).filter((t) => t.length >= 2))];
   if (terms.length === 0) return 'Give a search query of at least two characters.';
-  const hits: { score: number; mi: number; bi: number; pos: number }[] = [];
+  const blocks: { mi: number; bi: number; lower: string }[] = [];
   for (const m of v.msgs) {
     if (m.role === 'system') continue;
     for (let bi = 0; bi < m.blocks.length; bi++) {
       const b = m.blocks[bi]!;
       if (b.text.length === 0 || b.kind === 'thinking') continue;
       if (b.kind === 'text' && b.text.startsWith(MARK)) continue;
-      const lower = b.text.toLowerCase();
-      let distinct = 0;
-      let occ = 0;
-      let pos = -1;
-      for (const t of terms) {
-        let p = lower.indexOf(t);
-        if (p === -1) continue;
-        distinct++;
-        if (pos === -1 || p < pos) pos = p;
-        let c = 0;
-        while (p !== -1 && c < 20) {
-          c++;
-          p = lower.indexOf(t, p + t.length);
-        }
-        occ += c;
-      }
-      if (distinct === 0) continue;
-      const phrase = terms.length > 1 ? lower.indexOf(q) : -1;
-      if (phrase !== -1) pos = phrase;
-      hits.push({ score: distinct * 1000 + (phrase !== -1 ? 5000 : 0) + Math.min(occ, 50), mi: m.index, bi, pos });
+      blocks.push({ mi: m.index, bi, lower: b.text.toLowerCase() });
     }
   }
+  // A word found in every block says nothing about where to look; a rare one says a lot.
+  const firsts = blocks.map((b) => terms.map((t) => b.lower.indexOf(t)));
+  const weight = terms.map((_, ti) => {
+    let df = 0;
+    for (const f of firsts) if (f[ti] !== -1) df++;
+    return df === 0 ? 0 : Math.log(1 + blocks.length / df);
+  });
+  const order = terms.map((_, ti) => ti).sort((x, y) => weight[y]! - weight[x]!);
+  const hits: { score: number; mi: number; bi: number; pos: number }[] = [];
+  for (let k = 0; k < blocks.length; k++) {
+    const f = firsts[k]!;
+    const { lower } = blocks[k]!;
+    let whole = 0;
+    for (let ti = 0; ti < terms.length; ti++) if (f[ti] !== -1) whole += weight[ti]!;
+    if (whole === 0) continue;
+    // The best passage: around an occurrence of one of the two rarest words found, the other words close by.
+    let best = 0;
+    let pos = -1;
+    let tried = 0;
+    for (const ti of order) {
+      if (f[ti] === -1) continue;
+      if (++tried > 2) break;
+      let p = f[ti]!;
+      for (let n = 0; p !== -1 && n < 8; n++) {
+        const near = lower.slice(Math.max(0, p - NEAR), p + NEAR);
+        let sum = 0;
+        for (let tj = 0; tj < terms.length; tj++) if (f[tj] !== -1 && near.includes(terms[tj]!)) sum += weight[tj]!;
+        if (sum > best) {
+          best = sum;
+          pos = p;
+        }
+        p = lower.indexOf(terms[ti]!, p + terms[ti]!.length);
+      }
+    }
+    const phrase = terms.length > 1 ? lower.indexOf(q) : -1;
+    if (phrase !== -1) pos = phrase;
+    hits.push({ score: best + 0.25 * whole + (phrase !== -1 ? 2 * whole : 0), mi: blocks[k]!.mi, bi: blocks[k]!.bi, pos });
+  }
   if (hits.length === 0) return `Nothing in the archive matches "${query}".`;
-  hits.sort((a, b) => b.score - a.score || b.mi - a.mi || b.bi - a.bi);
+  hits.sort((x, y) => y.score - x.score || y.mi - x.mi || y.bi - x.bi);
   const top = hits.slice(0, 5);
   const each = Math.max(160, Math.floor((maxChars - 80) / top.length) - 60);
   const out: string[] = [`${hits.length} block${hits.length === 1 ? '' : 's'} match "${query}". Best ${top.length}:`];
@@ -178,7 +200,7 @@ const SCHEMA = {
   type: 'object',
   properties: {
     ref: { type: 'string', description: 'A ref from the digest: t12, m340 or m340.2.' },
-    query: { type: 'string', description: 'Words to search the cut content for.' },
+    query: { type: 'string', description: 'Words to search the cut content for. A few distinctive ones work best: a file name, a function name, part of an error message.' },
     offset: { type: 'integer', description: 'Characters to skip when continuing a long block.' },
     max_chars: { type: 'integer', description: 'Longest reply in characters. Default 6000.' },
   },
