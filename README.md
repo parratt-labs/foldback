@@ -6,8 +6,7 @@
   <a href="#use-it"><b>Quickstart</b></a> ·
   <a href="#results"><b>Results</b></a> ·
   <a href="#in-an-agent-framework"><b>Adapters</b></a> ·
-  <a href="#how-it-works"><b>How it works</b></a> ·
-  <a href="#limits"><b>Limits</b></a>
+  <a href="#how-it-works"><b>How it works</b></a>
 </p>
 
 <p align="center">
