@@ -63,7 +63,12 @@
     "vercel-ai",
     "langchain",
     "openai-agents",
-    "responses-api"
+    "responses-api",
+    "ai-agents",
+    "chat-compaction",
+    "claude-code",
+    "typescript",
+    "vercel-ai-sdk"
   ],
   "license": "MIT",
   "repository": {
