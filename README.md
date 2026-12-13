@@ -146,7 +146,105 @@ foldback splits the chat into requests and the work that followed each one. It b
 
 The best lines fill the space you give it. A quarter of that space goes to the newest messages, kept word for word, and a tool result never gets split from the call that made it.
 
-The digest ends with where the latest request stands: the file changes that still stand, and what was run after the last one, with the result.
+## What the digest keeps
+
+The older part of the chat becomes one digest. Each tool result in it is cut down to the part that tells: a file that was read comes down to the line that mattered, a test log to its error or its summary. When room runs short, the lines worth least for their length are left out first. Tags like `[m16.0]` point at the originals, and `recall` can open or search everything that was cut.
+
+The digest is made of these parts, and leaves out any the chat has nothing for:
+
+| Part | What it holds |
+|---|---|
+| Timeline | Each request in the person's own words, then the assistant's notes, its tool calls with what came back, and its closing reply |
+| Files | Each file touched and how: written, edited, read, searched or used in a command, with the names it defines |
+| Commands | The commands that were run, how often, and how many failed |
+| Web | The addresses that were fetched or searched |
+| Errors | Tool calls that failed. The ones never fixed come first, and a few that later worked are kept and marked |
+| State | The latest todo list or plan |
+| Names | Code names from the chat that the rest of the digest doesn't already show |
+| Latest work | Where the latest request stands: its file changes that still stand, and what was run after the last one, with the result |
+
+The newest messages follow the digest word for word.
+
+Here is the whole digest of [this example chat](https://github.com/parratt-labs/foldback/blob/main/docs/example-chat.json), 38 messages compacted with `budget: 1700`. The chat is short so the digest fits on one screen. A test rebuilds the digest from the chat, so it always matches what this version makes.
+
+<details>
+<summary><b>The example digest</b></summary>
+
+<!-- example digest: test/readme-example.test.ts checks this is what compact() makes -->
+```text
+<foldback v="1" covered="38" tail="9">
+Digest of the conversation so far, built by rule from the original messages (no model wrote it). Refs in brackets point at the originals: [t12] is a whole turn, [m340] a message, [m340.2] one block. To read one in full, or to search everything that was cut, call the `recall` tool. The most recent messages follow this digest word for word.
+
+## Timeline
+Oldest first, in the original words: `>` a tool call (→ what came back, ✗ it failed), `~` a note of the assistant, `=` its closing reply, `|` more from the person.
+[t1] USER: The CSV export times out for big accounts. Account 7 has about 40k invoices and gets a 504 every time. Find out why and fix it, and keep the export tests passing.
+  ~ I'll find the export code first.
+  > TodoWrite [>] Find the CSV export code (0/4 done)
+  > Grep /home/dev/invoices · def export_csv · content → app/routes/export.py:14:def export_csv(account_id):
+  > Read app/routes/export.py → 15 invoices = Invoice.query.filter_by(account_id=account_id).all() [m4.0]
+  > Read app/models.py → 22 items = db.relationship("LineItem", back_populates="invoice") [m6.0]
+  ~ Found it: export_csv runs one LineItem query per invoice, and inv.customer is lazy-loaded on top, so 40k invoices cost about 80k queries. Reproducing it before changing anything.
+  > TodoWrite [>] Reproduce the timeout with a big account (1/4 done)
+  > $ python scripts/seed.py --account 7 --invoices 40000 && time curl -s -o /dev/null -w '%{http_code}\n' localhost:5000/accounts/7/invoices.csv  # Seed a big account and time the export → seeding account 7: 40000 invoices, 118342 line items / done in 41.8s / 504 / real 0m30.04s / user 0m0.01s / sys 0m0.01s
+  ~ 504 after 30 s, the gateway timeout. Checking how SQLAlchemy eager-loads a one-to-many collection.
+  > TodoWrite [>] Fix the slow queries (2/4 done)
+  > WebFetch https://docs.sqlalchemy.org/en/20/orm/queryguide/relationships.html · How do selectinload and joinedload differ, and which suits a one-to-many collection? → joinedload adds a LEFT OUTER JOIN to the main query and loads the related rows in the same result. selectinload emits a second SELECT that loads the related rows for all… [m10.1]
+  ~ selectinload for the line items, joinedload for the customer.
+  > edit app/routes/export.py: invoices = ( ⏎ Invoice.query.filter_by(account_id=account_id) ⏎ .options(joinedload(Invoice.customer), selectinload(Invoice.items)) ⏎ .all()
+  > edit app/routes/export.py: writer.writerow([inv.number, inv.issued_on, inv.customer.name, inv.total, len(inv.items)])
+  > $ python -m pytest tests/test_export.py -q  # Run the export tests ✗ E NameError: name 'joinedload' is not defined [m16.0]
+  ~ The import is missing.
+  > edit app/routes/export.py: from sqlalchemy.orm import joinedload, selectinload ⏎ from app.models import Invoice
+  > $ python -m pytest tests/test_export.py -q  # Run the export tests → .... [100%] / 4 passed in 0.44s
+  > TodoWrite [>] Run the export tests (3/4 done)
+  > $ time curl -s -o /dev/null -w '%{http_code}\n' localhost:5000/accounts/7/invoices.csv  # Time the big export again → 200 / real 0m2.31s / user 0m0.01s / sys 0m0.01s
+  > TodoWrite all 4 done
+[t2] USER: Nice. Can you also stream the file instead of building it all in memory? Some accounts will get a lot bigger.
+  ~ Streaming it in chunks of about 64 KB.
+
+## Files
+w written, e edited, r read, s searched, x used in a command; @ last turn; (names defined)
+root: /home/dev/invoices/
+app/routes/export.py e4 r @t2 (rows)
+tests/test_export.py x2 @t1
+app/models.py r @t1
+scripts/seed.py x @t1
+/home/dev/invoices s @t1
+
+## Commands
+run from: /home/dev/invoices ×4
+python ×2 (1 failed) @t1: python -m pytest tests/test_export.py -q
+(+2 more commands)
+
+## Web
+https://docs.sqlalchemy.org/en/20/orm/queryguide/relationships.html @t1
+
+## Errors
+@t1 Bash python: E NameError: name 'joinedload' is not defined [m16.0] (later succeeded)
+
+## State
+TodoWrite @t1 [m23.0]:
+[x] Find the CSV export code
+[x] Reproduce the timeout with a big account
+[x] Fix the slow queries
+[x] Run the export tests
+
+## Names
+stream_with_context, invoice_id
+
+## Latest work
+Request [t2], oldest first.
+Changed:
+  edit app/routes/export.py: def rows(): ⏎ buf = io.StringIO() ⏎ writer = csv.writer(buf) ⏎ if buf.tell() > 64_000: ⏎ yield buf.getvalue() ⏎ buf.seek(0) ⏎ buf.truncate(0) ⏎ yield buf.getvalue() (+1 lines)
+  edit app/routes/export.py: from flask import Blueprint, Response, stream_with_contex…
+  write tests/test_export_stream.py: from tests.helpers import seed_invoices ⏎ def test_export_is_streamed(client, account): ⏎ seed_invoices(account, 5_000) ⏎ resp = client.get(f"/accounts/{account}/invoices.csv") ⏎ assert resp.status_code == 200 ⏎ assert resp.is_streamed (+1 lines)
+Run after the last change:
+  $ python -m pytest tests/test_export.py tests/test_export_stream.py -q → ..... [100%] / 5 passed in 1.93s
+  $ curl -s -o /dev/null -w 'first byte %{time_starttransfer}s, total %{time_total}s\n' localhost:5000/accounts/7/invoices.csv → first byte 0.41s, total 2.08s
+</foldback>
+```
+
+</details>
 
 ## Options
 

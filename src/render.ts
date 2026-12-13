@@ -487,8 +487,13 @@ export function prepare(
   refs = true,
 ): Prepared {
   const ranked = rankFiles(ledger.files, ledger.lastTurn);
-  const root = commonRoot(ranked.slice(0, 60).map((f) => f.path));
-  const base: Base = { root, cwd: ledger.dirs[0]?.dir ?? '' };
+  const top = ranked.slice(0, 60).map((f) => f.path);
+  let root = commonRoot(top);
+  const cwd = ledger.dirs[0]?.dir ?? '';
+  // A path a command named is relative to where the command ran: under a deeper root it would read as the wrong file.
+  const at = cwd.length > 1 ? cwd.replace(/\/?$/, '/') : '';
+  if (at.length > 0 && root.startsWith(at) && top.some((p) => !p.startsWith('/') && !p.startsWith('~'))) root = at;
+  const base: Base = { root, cwd };
   const lines = buildLines(turns, base, refs);
   return { ranked, base, lines, value: worth(lines, lineWeights) };
 }

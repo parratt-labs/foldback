@@ -186,6 +186,9 @@ export function commandHead(cmd: string): string {
 const ERROR_WORD =
   /error|exception|failed|failure|fatal|denied|not found|no such|cannot|can't|unable|invalid|panic|refused|timed? ?out|unexpected|undefined|traceback/i;
 
+/** A heading drawn with rules, like `==== FAILURES ====`: it names a part of the report, not the error. */
+const BANNER = /^([=\-_*#~+])\1{2,}\s.*\s\1{3,}$/;
+
 /** The most telling line of a failed tool result. */
 export function errorLine(raw: string): string {
   const text = unwrapResult(raw);
@@ -193,17 +196,23 @@ export function errorLine(raw: string): string {
   const lines = head.split('\n');
   let first = '';
   let best = '';
+  let banner = '';
   const traceback = head.indexOf('Traceback (most recent call last)') !== -1;
   for (let i = 0; i < lines.length; i++) {
     const l = lines[i]!.trim();
     if (l.length === 0) continue;
     if (first.length === 0 && !/^exit code\b/i.test(l)) first = l;
     if (ERROR_WORD.test(l) && !/^exit code\b/i.test(l) && !/^traceback/i.test(l)) {
+      // the error itself comes under the banner; the banner is kept only for want of anything better
+      if (BANNER.test(l)) {
+        if (banner.length === 0) banner = l;
+        continue;
+      }
       best = l;
       if (!traceback) break;
     }
   }
-  const pick = best.length > 0 ? best : first.length > 0 ? first : (lines[0] ?? '').trim();
+  const pick = (best || banner || first || (lines[0] ?? '').trim()).replace(/\s{2,}/g, ' ');
   return pick.length > 220 ? pick.slice(0, 217) + '...' : pick;
 }
 
@@ -562,6 +571,19 @@ function checklist(items: unknown[]): string | undefined {
   return lines.length > 0 ? lines.join('\n') : undefined;
 }
 
+/** The todo list a tool call's input holds, one item a line, when every item has a status; otherwise undefined. */
+export function checklistOf(input: unknown): string | undefined {
+  if (!isObj(input)) return undefined;
+  for (const k of Object.keys(input)) {
+    const v = input[k];
+    if (!Array.isArray(v) || v.length === 0) continue;
+    if (!v.every((it) => isObj(it) && Object.keys(it).some((x) => STATUS_KEY.test(x)))) continue;
+    const c = checklist(v);
+    if (c !== undefined) return c;
+  }
+  return undefined;
+}
+
 /** Render a state tool's input: a checklist when it holds a list of items, the plan text when it holds one. */
 export function stateText(input: unknown): { text: string; full: boolean } {
   if (typeof input === 'string') return { text: input, full: input.length >= 80 };
@@ -755,8 +777,11 @@ export function buildLedger(turns: readonly Turn[], stateTools: RegExp): Ledger 
       const op = opOf(call.name, call.input);
       const named = inputPaths(call.input);
       const command = inputCommand(call.name, call.input);
-      // Names come from the values a tool was called with, never from its parameter names.
-      for (const v of inputStrings(call.input)) identifiers(v, seen);
+      // Names come from the values a tool was called with, never from its parameter names,
+      // and from a todo list's items, never from its status words (`in_progress`).
+      const todo = checklistOf(call.input);
+      if (todo !== undefined) identifiers(todo, seen);
+      else for (const v of inputStrings(call.input)) identifiers(v, seen);
 
       for (const p of named) {
         const f = touch(p);

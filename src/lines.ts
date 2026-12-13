@@ -6,7 +6,7 @@
  * the scorer reads. Nothing here understands the text; it only splits,
  * counts and matches patterns.
  */
-import { errorLine, inputCommand, inputPaths, opOf } from './ledger.js';
+import { checklistOf, errorLine, inputCommand, inputPaths, opOf } from './ledger.js';
 import { statedExit, unwrapResult } from './normalize.js';
 import type { CallInfo, Note, Turn } from './turns.js';
 
@@ -523,6 +523,7 @@ export function changeGist(input: unknown, cap: number): string {
   let used = 0;
   let more = 0;
   let start = 0;
+  let firstLeft = '';
   const src = added.length > 20_000 ? added.slice(0, 20_000) : added;
   while (start < src.length) {
     let end = src.indexOf('\n', start);
@@ -531,13 +532,19 @@ export function changeGist(input: unknown, cap: number): string {
     start = end + 1;
     if (l.length < 3 || before.has(l) || /^[{}()[\];,]+$/.test(l)) continue;
     if (used + l.length + 3 > cap) {
+      if (more === 0) firstLeft = l;
       more++;
       continue;
     }
     picked.push(l);
     used += l.length + 3;
   }
-  if (picked.length === 0) return '';
+  if (picked.length === 0) {
+    // no new line fits whole: the first one, cut to the room, rather than nothing
+    const rest = more > 1 ? ` (+${more - 1} lines)` : '';
+    const room = cap - rest.length - 1;
+    return firstLeft.length === 0 || room < 20 ? '' : `${firstLeft.slice(0, room)}…${rest}`;
+  }
   return picked.join(' ⏎ ') + (more > 0 ? ` (+${more} lines)` : '');
 }
 
@@ -594,6 +601,17 @@ interface CallLine {
   said: string[];
 }
 
+/** A todo list (one `[x]`, `[>]` or `[ ]` item a line) as the steps under way and the count done. */
+export function todoGist(list: string): string {
+  const items = list.split('\n');
+  const done = items.filter((l) => l.startsWith('[x]')).length;
+  const doing = items.filter((l) => l.startsWith('[>]'));
+  if (doing.length > 0) return `${doing.join(' · ')} (${done}/${items.length} done)`;
+  if (done === items.length) return `all ${items.length} done`;
+  const next = items.find((l) => !l.startsWith('[x]'));
+  return `${done}/${items.length} done, next: ${next}`;
+}
+
 /** One tool call as one line: what was run or touched, and the telling part of what came back. */
 function callLine(c: CallInfo, base: Base, after: ReadonlySet<string>, withResult: boolean): CallLine {
   const name = shortTool(c.name);
@@ -601,6 +619,7 @@ function callLine(c: CallInfo, base: Base, after: ReadonlySet<string>, withResul
   const op = opOf(c.name, c.input);
   const line: CallLine = { text: '', ref: '', shell: false, edit: false, look: false, mutates: false, described: false, out: false, said: [] };
   let s: string;
+  let todo: string | undefined;
   if (cmd !== undefined) {
     line.shell = true;
     line.mutates = MUTATES.test(cmd.length > 600 ? cmd.slice(0, 600) : cmd);
@@ -614,11 +633,17 @@ function callLine(c: CallInfo, base: Base, after: ReadonlySet<string>, withResul
   } else {
     const named = inputPaths(c.input);
     const shown = named.slice(0, 2).map((p) => relTo(p, base.root));
-    if (op === 'edit' || op === 'write') {
+    const change = op === 'edit' || op === 'write' ? changeGist(c.input, GIST_CAP) : '';
+    todo = named.length === 0 ? checklistOf(c.input) : undefined;
+    // A tool named like a write that puts nothing in a file (a todo list) is shown like any other tool.
+    if ((op === 'edit' || op === 'write') && (named.length > 0 || change.length > 0)) {
       line.edit = true;
-      s = `${op} ${shown.join(', ')}${named.length > 2 ? ` +${named.length - 2}` : ''}`;
-      const change = changeGist(c.input, GIST_CAP);
+      s = shown.length > 0 ? `${op} ${shown.join(', ')}${named.length > 2 ? ` +${named.length - 2}` : ''}` : op;
       if (change.length > 0) s += `: ${change}`;
+    } else if (todo !== undefined) {
+      // a todo list: the step under way and how far along it is (the State part holds the latest list whole);
+      // what came back only says the list was saved
+      s = `${name} ${oneLine(todoGist(todo), CMD_CAP)}`;
     } else {
       line.look = op === 'read' || op === 'search';
       const rest = argGist(c.input, named, Math.max(0, CMD_CAP - shown.join(', ').length - name.length - 4));
@@ -631,7 +656,7 @@ function callLine(c: CallInfo, base: Base, after: ReadonlySet<string>, withResul
     }
   }
   if (c.error) s += ` ✗ ${resultGist(c, after, GIST_CAP)}`;
-  else if (withResult && !line.edit) {
+  else if (withResult && !line.edit && todo === undefined) {
     const g = resultGist(c, after, GIST_CAP);
     if (g.length > 0) {
       s += ` → ${g}`;

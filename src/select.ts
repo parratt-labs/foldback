@@ -139,6 +139,8 @@ export function fill(lines: Lines, value: Float64Array, room: number): Filled {
     const s = hs[0]!;
     pop();
     if (chosen[i] === 1 || s !== stamp[i]) continue;
+    // worth nothing here: the latest work already shows it
+    if (value[i]! <= 0) continue;
     const now = key(i);
     if (now < k * (1 - 1e-9)) {
       // other lines took some of what it says: put it back where it now belongs
