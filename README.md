@@ -146,6 +146,8 @@ foldback splits the chat into requests and the work that followed each one. It b
 
 The best lines fill the space you give it. A quarter of that space goes to the newest messages, kept word for word, and a tool result never gets split from the call that made it.
 
+The digest ends with where the latest request stands: the file changes that still stand, and what was run after the last one, with the result.
+
 ## Options
 
 ```ts
@@ -168,8 +170,8 @@ compact(history, {
   stateTools: /todo|plan|checklist/i, // tools whose latest call holds the plan
   humanText: (text) => text, // the part of a user message a person typed
   tailBlockChars: 2000,      // longest tool input or result kept whole
-  recallToolName: 'recall',  // or false to leave the recall hint out
-  weights: { files: 0.3 },   // room per section: timeline, files, commands, web, errors, state, names
+  recallToolName: 'recall',  // or false: no recall hint and no [m69.0] tags
+  weights: { files: 0.3 },   // room per section: timeline, files, commands, web, errors, state, names, work
   force: false,              // compact even if the chat already fits
 });
 ```

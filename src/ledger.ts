@@ -1,5 +1,5 @@
 import { bareFiles, basename, identifiers, paths as findPaths, rawUrls, urlKey } from './anchors.js';
-import { isObj } from './normalize.js';
+import { isObj, unwrapResult } from './normalize.js';
 import type { Turn } from './turns.js';
 
 export type Op = 'read' | 'edit' | 'write' | 'search' | 'run' | 'other';
@@ -187,7 +187,8 @@ const ERROR_WORD =
   /error|exception|failed|failure|fatal|denied|not found|no such|cannot|can't|unable|invalid|panic|refused|timed? ?out|unexpected|undefined|traceback/i;
 
 /** The most telling line of a failed tool result. */
-export function errorLine(text: string): string {
+export function errorLine(raw: string): string {
+  const text = unwrapResult(raw);
   const head = text.length > 20000 ? text.slice(0, 20000) : text;
   const lines = head.split('\n');
   let first = '';
@@ -262,6 +263,262 @@ export function commandPaths(command: string): string[] {
     if (!dup) out.add(b);
   }
   return [...out].slice(0, 8);
+}
+
+/** Throwaway places: a change there is not a change to the work. */
+const SCRATCH = /^(?:\/tmp\/|\/var\/tmp\/|\/private\/tmp\/|\/private\/var\/folders\/|\/var\/folders\/|\/dev\/)/;
+export const isScratch = (path: string): boolean => SCRATCH.test(path);
+
+/** What a shell command does to a file. `capture` is the output of a program sent to a file. */
+export type ChangeOp = 'edit' | 'write' | 'revert' | 'restore' | 'remove' | 'capture';
+
+/** One file a shell command changes. `path` is `*` when it acts on the whole working tree. */
+export interface ShellChange {
+  path: string;
+  op: ChangeOp;
+  /** The script that makes the change, when it is made by one (`python - <<EOF … open(path, 'w')`). */
+  code?: string;
+}
+
+export interface ShellEffect {
+  changes: ShellChange[];
+  /** It ran a program, as opposed to only looking at files or only changing them. */
+  ran: boolean;
+}
+
+const REDIR = '\u0001';
+
+/** A shell text as its simple commands, each a list of words. Quotes group; nothing is expanded. */
+export function simpleCommands(shell: string): string[][] {
+  const cmds: string[][] = [];
+  let words: string[] = [];
+  let cur = '';
+  let has = false;
+  let quote = '';
+  const endWord = (): void => {
+    if (has) words.push(cur);
+    cur = '';
+    has = false;
+  };
+  const endCmd = (): void => {
+    endWord();
+    if (words.length > 0) cmds.push(words);
+    words = [];
+  };
+  const n = shell.length;
+  for (let i = 0; i < n; i++) {
+    const ch = shell[i]!;
+    if (quote !== '') {
+      if (ch === quote) quote = '';
+      else if (ch === '\\' && quote === '"' && i + 1 < n) cur += shell[++i]!;
+      else cur += ch;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      has = true;
+    } else if (ch === '\\' && i + 1 < n) {
+      i++;
+      if (shell[i] !== '\n') {
+        cur += shell[i]!;
+        has = true;
+      }
+    } else if (ch === ' ' || ch === '\t') endWord();
+    else if (ch === '\n' || ch === ';' || ch === '(' || ch === ')') endCmd();
+    else if (ch === '&') {
+      if (shell[i + 1] === '>') continue; // `&> file`: the redirect that follows does the work
+      if (shell[i + 1] === '&') i++;
+      endCmd();
+    } else if (ch === '|') {
+      if (shell[i + 1] === '|' || shell[i + 1] === '&') i++;
+      endCmd();
+    } else if (ch === '>' || ch === '<') {
+      // a descriptor in front (`2>`) belongs to the redirect, not to the words
+      if (has && /^\d+$/.test(cur)) {
+        cur = '';
+        has = false;
+      } else endWord();
+      let op = ch;
+      if (shell[i + 1] === ch) {
+        op += ch;
+        i++;
+      }
+      if (shell[i + 1] === '&') {
+        // `2>&1`: another descriptor, not a file
+        i++;
+        while (i + 1 < n && /[\d-]/.test(shell[i + 1]!)) i++;
+      } else words.push(REDIR + op);
+    } else {
+      cur += ch;
+      has = true;
+    }
+  }
+  endCmd();
+  return cmds;
+}
+
+const HEREDOC_ALL = /<<-?[ \t]*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\1([^\n]*)\n([\s\S]*?)\n[ \t]*\2(?![A-Za-z0-9_])/g;
+const INLINE_CODE =
+  /(?:^|[\s;&|(])(?:python[\d.]*|node|bun|deno|ruby|perl|php)\b[^\n;&|]*?\s-(?:c|e)\s+(?:"((?:[^"\\]|\\[\s\S])*)"|'([^']*)')/g;
+/** A call in a script that writes a file; the group that matched holds what names the file. */
+const CODE_WRITE =
+  /\bopen\(\s*([^,()\n]+?)\s*,\s*(?:mode\s*=\s*)?["'][wax]|((?:Path|PurePath)\(\s*[^()\n]+?\s*\)|[A-Za-z_][\w.]*)\.write_(?:text|bytes)\(|\b(?:writeFileSync|writeFile|appendFileSync)\(\s*([^,()\n]+?)\s*,|\bFile\.write\(\s*([^,()\n]+?)\s*,|\bfile_put_contents\(\s*([^,()\n]+?)\s*,/g;
+const QUOTED = /^[rbfu]?(["'`])([^"'`\n{}]+)\1$/;
+
+/** The file a script expression names: a quoted path, `Path('…')`, or a variable set to one. */
+function literalPath(expr: string, code: string): string | undefined {
+  let e = expr.trim();
+  const wrapped = /^(?:Path|PurePath)\(\s*(.+?)\s*\)$/.exec(e);
+  if (wrapped !== null) e = wrapped[1]!;
+  const q = QUOTED.exec(e);
+  if (q !== null) return q[2];
+  if (!/^[A-Za-z_]\w*$/.test(e)) return undefined;
+  const set = new RegExp(`(?:^|[\\n;])\\s*${e}\\s*=\\s*(?:(?:Path|PurePath)\\(\\s*)?[rbfu]?(["'\`])([^"'\`\\n{}]+)\\1`).exec(code);
+  return set !== null ? set[2] : undefined;
+}
+
+/** A command with the text of its heredocs left out: `cat > a.py << 'EOF' …(12 lines)`. */
+export function withoutHeredocs(command: string): string {
+  HEREDOC_ALL.lastIndex = 0;
+  return command.replace(HEREDOC_ALL, (_m: string, q: string, tag: string, rest: string, body: string) => {
+    const n = body.split('\n').length;
+    return `<< ${q}${tag}${q}${rest} …(${n} line${n === 1 ? '' : 's'})`;
+  });
+}
+
+const LOOKS =
+  /^(?:cat|bat|sed|gsed|grep|egrep|fgrep|rg|ag|ack|ls|ll|find|fd|head|tail|nl|wc|awk|gawk|cut|sort|uniq|tr|tree|which|whereis|type|pwd|echo|printf|file|stat|diff|cmp|less|more|true|false|cd|pushd|popd|export|source|\.|set|unset|test|\[|xargs|tee|basename|dirname|realpath|readlink|date|printenv|whoami|hostname|uname|du|df|id|sleep|wait|read|column|jq|yq|xxd|hexdump|strings|md5sum|sha256sum|shasum|man|history|alias|ps|lsof)$/;
+const NOT_A_RUN = /^(?:rm|rmdir|mv|cp|mkdir|touch|chmod|chown|ln|patch|git|gh|kill|pkill|killall|tar|unzip|zip|gzip|gunzip|wget)$/;
+const INSTALLER = /^(?:pip[\d.]*|npm|pnpm|yarn|bun|uv|poetry|conda|mamba|apt|apt-get|brew|gem|bundle|composer|cargo|go)$/;
+const INSTALLS = /^(?:install|i|add|remove|rm|uninstall|ci|sync|update|upgrade|get|link|unlink|publish|init|login|logout|config|cache|pip|mod)$/;
+const WRAPPER = /^(?:sudo|time|nohup|command|env|exec|timeout|nice|stdbuf)$/;
+
+/**
+ * What a shell command does besides print: the files it changes, and whether
+ * it runs a program. Read from the command text alone: in-place edits
+ * (`sed -i`), redirects, scripts that write a file, and git commands that put
+ * files back.
+ */
+export function shellEffect(command: string): ShellEffect {
+  const changes: ShellChange[] = [];
+  if (command.length < 2) return { changes, ran: false };
+  const cmd = command.length > 20000 ? command.slice(0, 20000) : command;
+  const seen = new Set<string>();
+  const add = (path: string, op: ChangeOp, code?: string): void => {
+    const p = path.trim().replace(/[,;]+$/, '');
+    const k = p === '*' ? `*${op}` : p;
+    if (p.length === 0 || p === '-' || p === '/dev/null' || seen.has(k)) return;
+    if (p !== '*' && /[$`*?&<>|]/.test(p)) return;
+    seen.add(k);
+    changes.push(code !== undefined ? { path: p, op, code } : { path: p, op });
+  };
+
+  // Scripts given inline: a heredoc body, or the text after `python -c`.
+  const codes: string[] = [];
+  HEREDOC_ALL.lastIndex = 0;
+  const shell = cmd.replace(HEREDOC_ALL, (_m: string, _q: string, _tag: string, rest: string, body: string) => {
+    codes.push(body);
+    return ` ${rest}\n`;
+  });
+  INLINE_CODE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = INLINE_CODE.exec(shell)) !== null) codes.push(m[1] ?? m[2] ?? '');
+  for (const code of codes) {
+    if (code.length < 8) continue;
+    CODE_WRITE.lastIndex = 0;
+    while ((m = CODE_WRITE.exec(code)) !== null) {
+      const expr = (m[1] ?? m[2] ?? m[3] ?? m[4] ?? m[5] ?? '').trim();
+      const p = literalPath(expr, code);
+      if (p === undefined) continue;
+      // named twice: read, then written back (a variable that holds the path: set, read, written)
+      let twice = code.indexOf(p) !== code.lastIndexOf(p);
+      if (!twice && /^[A-Za-z_]\w*$/.test(expr)) twice = (code.match(new RegExp(`\\b${expr}\\b`, 'g')) ?? []).length >= 3;
+      add(p, twice ? 'edit' : 'write', code);
+    }
+  }
+
+  let ran = false;
+  for (const all of simpleCommands(shell)) {
+    const redirs: { target: string; append: boolean }[] = [];
+    const plain: string[] = [];
+    for (let k = 0; k < all.length; k++) {
+      const w = all[k]!;
+      if (w.charCodeAt(0) !== 1) plain.push(w);
+      else {
+        const target = all[++k];
+        if (target !== undefined && w !== REDIR + '<' && w !== REDIR + '<<') redirs.push({ target, append: w === REDIR + '>>' });
+      }
+    }
+    let s = 0;
+    while (s < plain.length && (/^[A-Za-z_][A-Za-z0-9_]*=/.test(plain[s]!) || WRAPPER.test(plain[s]!))) s++;
+    const prog = plain[s] !== undefined ? basename(plain[s]!) : '';
+    const args = plain.slice(s + 1);
+    const authored = prog === 'cat' || prog === 'echo' || prog === 'printf';
+    for (const r of redirs) add(r.target, authored ? (r.append ? 'edit' : 'write') : 'capture');
+    if (prog.length === 0) continue;
+
+    if (prog === 'sed' || prog === 'gsed' || prog === 'perl') {
+      let inPlace = false;
+      let script = prog === 'perl';
+      const files: string[] = [];
+      for (let k = 0; k < args.length; k++) {
+        const a = args[k]!;
+        if (a === '--in-place' || a.startsWith('--in-place=')) inPlace = true;
+        else if (a === '--expression' || a === '--file') {
+          script = true;
+          k++;
+        } else if (/^-[A-Za-z]/.test(a)) {
+          if (/^-[A-Za-z]*i/.test(a)) {
+            inPlace = true;
+            if (prog !== 'perl' && args[k + 1] === '') k++; // BSD sed: -i ''
+          }
+          if (/^-[A-Za-z]*[ef]$/.test(a)) {
+            script = true;
+            k++;
+          }
+        } else if (!a.startsWith('--')) files.push(a);
+      }
+      if (inPlace) {
+        if (!script) files.shift();
+        for (const f of files) add(f, 'edit');
+      }
+    } else if (prog === 'git') {
+      let k = 0;
+      while (k < args.length && args[k]!.startsWith('-')) k += args[k] === '-C' || args[k] === '-c' ? 2 : 1;
+      const sub = args[k] ?? '';
+      const rest = args.slice(k + 1);
+      if (sub === 'checkout' || sub === 'restore') {
+        const dd = rest.indexOf('--');
+        const named = (dd !== -1 ? rest.slice(dd + 1) : rest).filter((a) => !a.startsWith('-'));
+        for (const f of named) {
+          if (f === '.') add('*', 'revert');
+          else if (dd !== -1 || f.indexOf('/') !== -1 || HAS_EXT.test(f)) add(f, 'revert');
+        }
+      } else if (sub === 'stash') {
+        const what = rest[0];
+        if (what === undefined || what === 'push' || what === 'save' || what.startsWith('-')) add('*', 'revert');
+        else if (what === 'pop' || what === 'apply') add('*', 'restore');
+      } else if (sub === 'reset' && rest.indexOf('--hard') !== -1) add('*', 'revert');
+      else if (sub === 'clean') add('*', 'remove');
+      else if (/^(?:apply|am|cherry-pick|revert|merge|rebase|pull)$/.test(sub)) add('*', 'edit');
+      else if (sub === 'rm') for (const f of rest) if (!f.startsWith('-')) add(f, 'remove');
+    } else if (prog === 'patch') add('*', 'edit');
+    else if (prog === 'rm') {
+      for (const f of args) if (!f.startsWith('-')) add(f, 'remove');
+    } else if (prog === 'mv' || prog === 'cp') {
+      const named = args.filter((a) => !a.startsWith('-'));
+      if (named.length >= 2) {
+        if (prog === 'mv') for (const f of named.slice(0, -1)) add(f, 'remove');
+        add(named[named.length - 1]!, 'write');
+      }
+    }
+
+    if (LOOKS.test(prog) || NOT_A_RUN.test(prog)) continue;
+    if (INSTALLER.test(prog) && INSTALLS.test(args[0] ?? '')) continue;
+    if (/^python[\d.]*$/.test(prog) && args[0] === '-m' && /^pip[\d.]*$/.test(args[1] ?? '')) continue;
+    ran = true;
+  }
+  return { changes, ran };
 }
 
 function definedNames(input: unknown, into: Map<string, number>): void {
@@ -534,10 +791,22 @@ export function buildLedger(turns: readonly Turn[], stateTools: RegExp): Ledger 
           c.last = turn.n;
           c.example = command;
         }
+        // A file the command changes counts as changed, not only as used.
+        const changed = new Map<string, ChangeOp>();
+        for (const ch of shellEffect(command).changes) if (ch.path !== '*') changed.set(ch.path, ch.op);
         for (const p of commandPaths(command)) {
+          if (changed.has(p)) continue;
           const f = touch(p);
           f.run++;
           f.last = turn.n;
+        }
+        for (const [p, how] of changed) {
+          const f = touch(p);
+          if (how === 'remove') f.run++;
+          else if (how === 'write' || how === 'capture') f.write++;
+          else f.edit++;
+          f.last = turn.n;
+          if (how !== 'remove') f.lastChange = turn.n;
         }
       }
 
@@ -547,8 +816,9 @@ export function buildLedger(turns: readonly Turn[], stateTools: RegExp): Ledger 
 
       const target = named[0] ?? (command !== undefined ? commandHead(command) : '');
       const key = call.name + '\u0000' + target;
-      if (call.error) {
-        const line = errorLine(call.rText);
+      const line = call.error ? errorLine(call.rText) : '';
+      // A failure that printed nothing (a search with no match) is not an error to keep.
+      if (call.error && line.length > 0) {
         const ekey = call.name + '\u0000' + line.replace(/\d+/g, '#');
         const prev = errors.get(ekey);
         errors.delete(ekey);

@@ -1,9 +1,10 @@
 import { buildLedger } from './ledger.js';
 import { defaultHumanText, detectFormat, isObj, normalize } from './normalize.js';
-import { DEFAULT_WEIGHTS, MARK, clip, prepare, renderDigest } from './render.js';
+import { DEFAULT_WEIGHTS, MARK, TUNE, clip, prepare, renderDigest } from './render.js';
 import { stripBrief } from './brief.js';
 import { estimateTokens } from './tokens.js';
 import { buildTurns } from './turns.js';
+import { buildWork } from './work.js';
 import type { Archive, CompactOptions, CompactResult, Format, Msg, SectionWeights } from './types.js';
 
 const DEFAULT_STATE_TOOLS = /todo|plan|checklist/i;
@@ -45,7 +46,7 @@ function digestBody(text: string): string {
   return body.trim();
 }
 
-function shrinkValue(v: unknown, cap: number, ref: string): unknown {
+function shrinkValue(v: unknown, cap: number, ref: string | undefined): unknown {
   if (typeof v === 'string') return v.length > cap ? clip(v, cap, ref) : v;
   if (Array.isArray(v)) return v.map((x) => shrinkValue(x, cap, ref));
   if (isObj(v)) {
@@ -57,9 +58,11 @@ function shrinkValue(v: unknown, cap: number, ref: string): unknown {
 }
 
 type Obj = Record<string, unknown>;
+/** The ref of a block of the message being clipped; undefined when the digest carries no refs. */
+type Ref = (bi: number) => string | undefined;
 
 /** Clip the text parts of a content value: a string, or a list of parts whose blocks line up with it. */
-function shrinkContent(raw: Obj, m: Msg, textCap: number, ref: (bi: number) => string): Obj {
+function shrinkContent(raw: Obj, m: Msg, textCap: number, ref: Ref): Obj {
   const content = raw.content;
   if (typeof content === 'string') {
     return content.length > textCap ? { ...raw, content: clip(content, textCap, ref(0)) } : raw;
@@ -78,11 +81,11 @@ function shrinkContent(raw: Obj, m: Msg, textCap: number, ref: (bi: number) => s
 }
 
 /** A string clipped, or a structure with its long strings clipped. */
-const shrinkAny = (v: unknown, cap: number, ref: string): unknown =>
+const shrinkAny = (v: unknown, cap: number, ref: string | undefined): unknown =>
   typeof v === 'string' ? clip(v, cap, ref) : shrinkValue(v, cap, ref);
 
 /** One OpenAI Responses or Agents SDK item. */
-function shrinkResponses(raw: Obj, m: Msg, blockCap: number, textCap: number, ref: (bi: number) => string): unknown {
+function shrinkResponses(raw: Obj, m: Msg, blockCap: number, textCap: number, ref: Ref): unknown {
   const t = typeof raw.type === 'string' ? raw.type : 'message';
   if (t === 'message') return shrinkContent(raw, m, textCap, ref);
   const copy: Obj = { ...raw };
@@ -108,7 +111,7 @@ function shrinkResponses(raw: Obj, m: Msg, blockCap: number, textCap: number, re
 }
 
 /** A Vercel AI SDK tool output, clipped. JSON is turned into text so it really gets shorter. */
-function shrinkAiOutput(o: unknown, cap: number, ref: string): unknown {
+function shrinkAiOutput(o: unknown, cap: number, ref: string | undefined): unknown {
   if (!isObj(o) || typeof o.type !== 'string') return shrinkAny(o, cap, ref);
   switch (o.type) {
     case 'text':
@@ -130,7 +133,7 @@ function shrinkAiOutput(o: unknown, cap: number, ref: string): unknown {
 }
 
 /** One Vercel AI SDK model message. */
-function shrinkAiSdk(raw: Obj, m: Msg, blockCap: number, textCap: number, ref: (bi: number) => string): unknown {
+function shrinkAiSdk(raw: Obj, m: Msg, blockCap: number, textCap: number, ref: Ref): unknown {
   const content = raw.content;
   if (!Array.isArray(content)) return shrinkContent(raw, m, textCap, ref);
   return {
@@ -159,7 +162,7 @@ function shrinkAiSdk(raw: Obj, m: Msg, blockCap: number, textCap: number, ref: (
  * clipped. Messages with nothing oversized are returned as they are, and
  * thinking blocks are never touched.
  */
-function shrinkMessage(raw: unknown, m: Msg, blockCap: number, textCap: number, format: Format): unknown {
+function shrinkMessage(raw: unknown, m: Msg, blockCap: number, textCap: number, format: Format, refs = true): unknown {
   let over = false;
   for (const b of m.blocks) {
     if ((b.kind === 'call' || b.kind === 'result') && b.text.length > blockCap) over = true;
@@ -167,7 +170,7 @@ function shrinkMessage(raw: unknown, m: Msg, blockCap: number, textCap: number, 
     if (over) break;
   }
   if (!over || !isObj(raw)) return raw;
-  const ref = (bi: number): string => `m${m.index}.${bi}`;
+  const ref: Ref = (bi) => (refs ? `m${m.index}.${bi}` : undefined);
   if (format === 'responses') return shrinkResponses(raw, m, blockCap, textCap, ref);
   if (format === 'ai-sdk') return shrinkAiSdk(raw, m, blockCap, textCap, ref);
   if (m.role === 'tool') return { ...raw, content: clip(m.blocks[0]!.text, blockCap, ref(0)) };
@@ -253,7 +256,6 @@ export function compact(messages: readonly unknown[], options: CompactOptions = 
   const baseHuman = options.humanText ?? defaultHumanText;
   const human = (t: string): string => (t.startsWith(MARK) ? '' : baseHuman(stripBrief(t)));
   const weights: SectionWeights = { ...DEFAULT_WEIGHTS, ...options.weights };
-  const blockCap = Math.max(200, Math.floor(options.tailBlockChars ?? 2000));
   const recallTool = options.recallToolName === undefined ? 'recall' : options.recallToolName;
   const st = options.stateTools ?? DEFAULT_STATE_TOOLS;
   const stateTools = st.global || st.sticky ? new RegExp(st.source, st.flags.replace(/[gy]/g, '')) : st;
@@ -311,8 +313,13 @@ export function compact(messages: readonly unknown[], options: CompactOptions = 
   // 3. The recent messages kept word for word. A cut is only allowed where the
   //    kept part starts cleanly: never on a tool result whose call was cut.
   const budgetChars = Math.floor(budget * cpt);
-  const textCap = Math.max(blockCap, budgetChars >> 1);
   const tailRoom = Math.floor(budgetChars * tailShare);
+  // One kept tool result never outgrows the room the kept messages have, so a small budget still has a digest.
+  let blockCap = Math.max(200, Math.floor(options.tailBlockChars ?? 2000));
+  if (options.tailBlockChars === undefined && TUNE.tailBlockShare > 0) {
+    blockCap = Math.max(200, Math.min(blockCap, Math.floor(tailRoom * TUNE.tailBlockShare)));
+  }
+  const textCap = Math.max(blockCap, budgetChars >> 1);
   // Where each call sits, and for every start, the earliest call that a result
   // from there on answers. Keeping a result whose call was cut breaks the chat.
   const callAt = new Map<string, number>();
@@ -365,7 +372,7 @@ export function compact(messages: readonly unknown[], options: CompactOptions = 
   const turns = buildTurns(msgs, head, cut, human);
   const ledger = buildLedger(turns, stateTools);
   const tailRaw: unknown[] = [];
-  for (let i = cut; i < n; i++) tailRaw.push(shrinkMessage(history[i], msgs[i]!, blockCap, textCap, format));
+  for (let i = cut; i < n; i++) tailRaw.push(shrinkMessage(history[i], msgs[i]!, blockCap, textCap, format, recallTool !== false));
   const tailParts: string[] = [];
   let tailMedia = 0;
   for (const m of normalize(tailRaw, format)) {
@@ -376,13 +383,16 @@ export function compact(messages: readonly unknown[], options: CompactOptions = 
   }
   const tailTokens = (tailParts.length > 0 ? count(tailParts.join('\n')) : 0) + tailMedia * MEDIA_TOKENS;
 
-  const prepared = prepare(turns, ledger, options.lineWeights);
+  const prepared = prepare(turns, ledger, options.lineWeights, recallTool !== false);
+  // Where the latest request stands, read from all of it: the part the digest covers and the kept messages,
+  // whose long tool calls and results are clipped.
+  const work = weights.work > 0 ? buildWork(cut < n ? buildTurns(msgs, head, n, human) : turns) : undefined;
   const floorChars = Math.floor(budgetChars * 0.25);
   let chars = Math.max(floorChars, budgetChars - Math.ceil(tailTokens * cpt));
   let digest = '';
   let digestTokens = 0;
   for (let round = 0; round < 4; round++) {
-    digest = renderDigest({ turns, ledger, prepared, chars, weights, covered: n, tail: n - cut, recallTool, carried });
+    digest = renderDigest({ turns, ledger, prepared, chars, weights, covered: n, tail: n - cut, recallTool, carried, work });
     digestTokens = count(digest);
     const target = Math.max(budget - tailTokens, Math.floor(budget * 0.25));
     if (digestTokens <= target) break;

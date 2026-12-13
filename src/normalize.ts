@@ -115,6 +115,29 @@ const ERROR_HEAD =
   /^\s*(?:error\b|err!|fatal\b|traceback \(most recent call last\)|exception\b|panic:|command not found|permission denied|\[?stderr\]?:?\s*\S)/i;
 const EXIT_CODE = /\b(?:exit(?:ed with)? (?:code|status)|returncode|exit_code)\s*[:=]?\s*(-?\d+)/i;
 
+const EXIT_OPEN =
+  /^\s*(?:<(returncode|exit_?code|exit_?status)>\s*(-?\d+)\s*<\/\1>|(?:exit(?:ed with)? (?:code|status)|returncode|exit_code)\s*[:=]?\s*(-?\d+))/i;
+
+/** The exit code a tool result opens with, when its harness wrote one there. */
+export function statedExit(text: string): number | undefined {
+  const m = EXIT_OPEN.exec(text.length > 200 ? text.slice(0, 200) : text);
+  if (m === null) return undefined;
+  const code = Number(m[2] ?? m[3]);
+  return Number.isFinite(code) ? code : undefined;
+}
+
+const EXIT_TAG = /^\s*<(returncode|exit_?code|exit_?status)>\s*-?\d+\s*<\/\1>[ \t]*\n?/i;
+const WRAP_OPEN = /^\s*<(output|stdout|result)>[ \t]*\n?/i;
+const WRAP_CLOSE = /\n?[ \t]*<\/(?:output|stdout|result)>\s*$/i;
+
+/** A tool result without the tags a harness wrapped around the output (`<returncode>0</returncode><output>…</output>`). */
+export function unwrapResult(text: string): string {
+  if (text.length === 0 || text.trimStart().charCodeAt(0) !== 60) return text;
+  let s = text.replace(EXIT_TAG, '');
+  if (WRAP_OPEN.test(s)) s = s.replace(WRAP_OPEN, '').replace(WRAP_CLOSE, '');
+  return s;
+}
+
 /** Used only where the wire format has no error flag (OpenAI tool messages). */
 export function looksLikeError(text: string): boolean {
   const head = text.slice(0, 400);
@@ -443,6 +466,11 @@ export function normalize(messages: readonly unknown[], format: Format): Msg[] {
         }
         if (b.error === undefined) {
           b.error = format === 'openai' || format === 'responses' ? looksLikeError(b.text) : false;
+        }
+        // A result that opens by stating a non-zero exit code failed, whatever the flag says.
+        if (b.error !== true) {
+          const code = statedExit(b.text);
+          if (code !== undefined && code !== 0) b.error = true;
         }
       }
     }

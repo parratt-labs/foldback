@@ -7,6 +7,7 @@
  * counts and matches patterns.
  */
 import { errorLine, inputCommand, inputPaths, opOf } from './ledger.js';
+import { statedExit, unwrapResult } from './normalize.js';
 import type { CallInfo, Note, Turn } from './turns.js';
 
 /** Who a line came from. Each group has its own weights. */
@@ -329,8 +330,14 @@ const TELLS = /\b(?:pass(?:ed|es|ing)?|fail(?:ed|s|ure|ures)?|errors?|warnings?|
  */
 export function resultGist(c: CallInfo, after: ReadonlySet<string>, cap: number): string {
   if (c.rMsg === -1 || c.rText.length === 0) return '';
-  if (c.error) return oneLine(errorLine(c.rText), cap);
-  const text = c.rText;
+  if (c.error) {
+    const l = errorLine(c.rText);
+    if (l.length > 0) return oneLine(l, cap);
+    const code = statedExit(c.rText);
+    return code !== undefined ? `exit ${code}` : '';
+  }
+  const text = unwrapResult(c.rText);
+  if (text.length === 0) return '';
   if (text.length <= 140) {
     const flat = text.replace(/\s*\n\s*/g, ' / ').replace(/\s+/g, ' ').trim();
     return flat.length > 0 && flat.length <= cap ? flat : '';
@@ -378,8 +385,128 @@ export function resultGist(c: CallInfo, after: ReadonlySet<string>, cap: number)
   return '';
 }
 
+const DECOR = /^[=\-*_#~ ]{3,}|[=\-*_#~ ]{3,}$/g;
+
+/**
+ * How a run ended, for the list of what was run after the last change: the
+ * error line of a failure, and the closing lines that report an outcome
+ * (`Ran 115 tests`, `OK`, `1 skipped in 0.07s`).
+ */
+export function outcome(c: CallInfo, cap: number): string {
+  if (c.rMsg === -1) return '';
+  const whole = unwrapResult(c.rText).trim();
+  let failed = '';
+  if (c.error) {
+    failed = errorLine(whole);
+    if (failed.length === 0) {
+      const code = statedExit(c.rText);
+      failed = code !== undefined ? `exit ${code}` : 'failed';
+    }
+  }
+  if (whole.length === 0) return failed;
+  const flat = whole.replace(/\s*\n\s*/g, ' / ').replace(/\s+/g, ' ');
+  if (flat.length <= cap) return flat;
+  const text = whole.length > 6000 ? whole.slice(whole.length - 6000) : whole;
+  const closing: string[] = [];
+  for (const raw of text.split('\n').slice(-8)) {
+    const l = raw.replace(DECOR, '').replace(/\s+/g, ' ').trim();
+    if (l.length < 2 || l.length > cap || l === failed || /^(?:File "|at \S+ \(|Traceback\b)/.test(l)) continue;
+    if (TELLS.test(l) && (HAS_NUM.test(l) || l.length < 12)) closing.push(l);
+  }
+  const parts = failed.length > 0 ? [failed, ...closing.slice(-1)] : closing.slice(-2);
+  if (parts.length === 0) {
+    const last = text.split('\n').pop() ?? '';
+    return oneLine(last.replace(/\s+/g, ' ').trim(), cap);
+  }
+  const joined = parts.join(' / ');
+  return joined.length <= cap ? joined : oneLine(parts[0]!, cap);
+}
+
+const TRIPLE = /\'\'\'|"""/;
+/** A line that opens a text: `old = '…`, `new = """…`. */
+const OPENS = /^[A-Za-z_]\w*\s*=\s*[rbfu]?['"]/;
+const OPEN_QUOTE = /^(?:[A-Za-z_]\w*\s*=\s*)?[rbfu]?(?:\'\'\'|"""|'|")\\?/;
+const CLOSE_QUOTE = /(?:\'\'\'|"""|'|")[),;]*$/;
+/** A script line without what wraps a text: `new = """` in front, a closing quote behind. */
+const coreOf = (l: string): string => l.replace(OPEN_QUOTE, '').replace(CLOSE_QUOTE, '').trim();
+
+/**
+ * The lines an edit script puts in. A script that swaps one text for another
+ * gives the old text, then the new one: the lines it keeps are in both, the
+ * lines it adds only in the new text. '' when the script has no such shape.
+ */
+export function scriptGist(code: string, cap: number): string {
+  const src = code.length > 30_000 ? code.slice(0, 30_000) : code;
+  // a text may be given on one line with its line breaks written out (\n)
+  const raw: string[] = [];
+  for (const line of src.split('\n')) for (const piece of line.split('\\n')) raw.push(piece.trim());
+  const core = raw.map(coreOf);
+  // the new text holds the lines that repeat earlier ones
+  const met = new Set<string>();
+  let from = -1;
+  let to = -1;
+  for (let i = 0; i < core.length; i++) {
+    const l = core[i]!;
+    if (l.length < 6) continue;
+    if (met.has(l)) {
+      if (from === -1) from = i;
+      to = i;
+    } else met.add(l);
+  }
+  if (from === -1) return '';
+  // it opens where its string opens, and runs to where that string closes
+  let start = from;
+  for (let i = from; i >= Math.max(0, from - 60); i--) {
+    if (TRIPLE.test(raw[i]!) || OPENS.test(raw[i]!)) {
+      start = i;
+      break;
+    }
+  }
+  const closes = TRIPLE.test(raw[start]!) ? TRIPLE : CLOSE_QUOTE;
+  let end = to;
+  for (let i = Math.max(to, start + 1); i < Math.min(raw.length, to + 60); i++) {
+    if (closes.test(raw[i]!)) {
+      end = i;
+      break;
+    }
+  }
+  const before = new Set<string>();
+  for (let i = 0; i < start; i++) before.add(core[i]!);
+  const picked: string[] = [];
+  let used = 0;
+  let more = 0;
+  for (let i = start; i <= end; i++) {
+    if (before.has(core[i]!)) continue;
+    const shown = i === start ? raw[i]!.replace(OPEN_QUOTE, '') : raw[i]!;
+    const l = (i === end ? shown.replace(CLOSE_QUOTE, '') : shown).replace(/\\(["'])/g, '$1').trim();
+    if (l.length < 3 || /^[{}()[\];,]+$/.test(l)) continue;
+    const cost = l.length + (picked.length > 0 ? 3 : 0);
+    if (used + cost > cap) {
+      more++;
+      continue;
+    }
+    picked.push(l);
+    used += cost;
+  }
+  if (picked.length === 0) return '';
+  return picked.join(' ⏎ ') + (more > 0 ? ` (+${more} lines)` : '');
+}
+
+const PLUMBING =
+  /^(?:import\s|from\s+\S+\s+import\s|with\s+open\(|[\w.]+\s*=\s*open\(|[\w.]+\s*=\s*[\w.]+\.read(?:lines|_text)?\(\)|[\w.]+\.write(?:lines|_text)?\(|[\w.]+\.close\(\)|print\(|sys\.exit|exit\(|#)/;
+
+/** An edit script without the lines that only open, read, write and report: what is left says what it changes. */
+export function scriptBody(code: string): string {
+  const out: string[] = [];
+  for (const line of (code.length > 30_000 ? code.slice(0, 30_000) : code).split('\n')) {
+    const l = line.replace(/\s+/g, ' ').trim();
+    if (l.length > 0 && !PLUMBING.test(l)) out.push(l);
+  }
+  return out.join(' ⏎ ');
+}
+
 /** The first lines that an edit puts in and that were not there before. */
-function changeGist(input: unknown, cap: number): string {
+export function changeGist(input: unknown, cap: number): string {
   if (typeof input !== 'object' || input === null || Array.isArray(input)) return '';
   const o = input as Record<string, unknown>;
   let added = '';
@@ -456,6 +583,8 @@ const GIST_CAP = 170;
 
 interface CallLine {
   text: string;
+  /** The ref of the result (` [m12.0]`), or '' when the result is short enough to need none. */
+  ref: string;
   shell: boolean;
   edit: boolean;
   look: boolean;
@@ -470,7 +599,7 @@ function callLine(c: CallInfo, base: Base, after: ReadonlySet<string>, withResul
   const name = shortTool(c.name);
   const cmd = inputCommand(c.name, c.input);
   const op = opOf(c.name, c.input);
-  const line: CallLine = { text: '', shell: false, edit: false, look: false, mutates: false, described: false, out: false, said: [] };
+  const line: CallLine = { text: '', ref: '', shell: false, edit: false, look: false, mutates: false, described: false, out: false, said: [] };
   let s: string;
   if (cmd !== undefined) {
     line.shell = true;
@@ -510,7 +639,7 @@ function callLine(c: CallInfo, base: Base, after: ReadonlySet<string>, withResul
     }
   }
   // The ref of the result, so what a listed call returned is one recall away.
-  if (c.rMsg !== -1 && c.rText.length > 200) s += ` [m${c.rMsg}.${c.rBlock}]`;
+  if (c.rMsg !== -1 && c.rText.length > 200) line.ref = ` [m${c.rMsg}.${c.rBlock}]`;
   line.text = s;
   return line;
 }
@@ -540,7 +669,7 @@ const sizeOf = (t: Turn): number => {
  * only for what was asked and how it ended, the oldest not at all (they stay
  * in the archive). So the cost does not grow with the length of the chat.
  */
-export function buildLines(turns: readonly Turn[], base: Base): Lines {
+export function buildLines(turns: readonly Turn[], base: Base, refs = true): Lines {
   const units: Unit[] = [];
   const heads: number[] = turns.map(() => -1);
   const vocab = new Map<string, number>();
@@ -695,8 +824,9 @@ export function buildLines(turns: readonly Turn[], base: Base): Lines {
           else if (l.edit) x[F.reedit] = 1;
           else x[F.reread] = 1;
         }
-        shape(x, l.text, false);
-        add(ti, 'call', c, 0, l.text, MARK_LEN, x, false, false);
+        // Measured with its ref, as the weights were fitted; shown without it when there is nothing to recall with.
+        shape(x, l.text + l.ref, false);
+        add(ti, 'call', c, 0, refs ? l.text + l.ref : l.text, MARK_LEN, x, false, false);
         for (let k = 0; k < l.said.length; k++) {
           const sx = blank();
           sx[F.said] = 1;

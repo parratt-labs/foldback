@@ -61,6 +61,8 @@ export interface SectionWeights {
   state: number;
   /** Code names (identifiers) the rest of the digest does not already show. */
   names: number;
+  /** The latest request's work: the files it changed and what was run after the last change. */
+  work: number;
 }
 
 export interface CompactOptions {
