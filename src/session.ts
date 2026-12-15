@@ -284,11 +284,37 @@ export function projectDirs(): string[] {
 const newest = (files: readonly SessionFile[]): SessionFile | undefined =>
   files.reduce<SessionFile | undefined>((best, f) => (best === undefined || f.mtime > best.mtime ? f : best), undefined);
 
-/** The newest session started in `cwd`, or failing that the newest one on this machine. */
-export function newestSession(cwd: string): { file: string; here: boolean } | undefined {
-  // Claude Code names a project's folder after its path, every other character turned into a dash
-  const own = newest(sessionFiles(join(projectsDir(), cwd.replace(/[^A-Za-z0-9]/g, '-'))));
-  if (own !== undefined) return { file: own.file, here: true };
+/** Claude Code names a project's folder after the path it was started in, every other character turned into a dash. */
+const projectFolder = (cwd: string): string => join(projectsDir(), cwd.replace(/[^A-Za-z0-9]/g, '-'));
+
+/**
+ * The session to fold when none is named. Run from inside a Claude Code
+ * session (by its shell tool, say), that is the session itself, which Claude
+ * Code names in the environment: `current`. Otherwise it is the newest session
+ * started in `cwd`. Failing that, the newest one from the nearest folder above
+ * it that has any (a project is often opened at its top and worked on from a
+ * folder below), named in `above`. Failing that, the newest one on this machine.
+ */
+export function newestSession(cwd: string): { file: string; here: boolean; above?: string; current?: boolean } | undefined {
+  const id = process.env.CLAUDE_CODE_SESSION_ID;
+  if (id !== undefined && /^[A-Za-z0-9-]+$/.test(id)) {
+    for (const dir of [projectFolder(cwd), ...projectDirs()]) {
+      const file = join(dir, `${id}.jsonl`);
+      try {
+        const st = statSync(file);
+        if (st.isFile() && st.size > 0) return { file, here: true, current: true };
+      } catch {
+        // not in this folder
+      }
+    }
+  }
+  for (let dir = cwd; ; ) {
+    const own = newest(sessionFiles(projectFolder(dir)));
+    if (own !== undefined) return dir === cwd ? { file: own.file, here: true } : { file: own.file, here: false, above: dir };
+    const up = dirname(dir);
+    if (up === dir) break;
+    dir = up;
+  }
   const any = newest(projectDirs().flatMap((d) => sessionFiles(d)));
   return any === undefined ? undefined : { file: any.file, here: false };
 }

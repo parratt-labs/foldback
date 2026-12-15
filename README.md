@@ -43,7 +43,7 @@ That's 30% more right answers with DeepSeek and 25% more with Grok. foldback's v
 
 ### Try it on a chat you already have
 
-No install and no code. If you use Claude Code, this folds your newest session in the folder you are in, prints what the model would be sent, and tells you how long it took:
+No install and no code. If you use Claude Code, this folds your newest session in the folder you are in (or, run from inside a session, that session), prints what the model would be sent, and tells you how long it took:
 
 ```bash
 npx foldback --last

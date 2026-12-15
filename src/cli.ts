@@ -208,7 +208,13 @@ function openChat(a: Args, file: string | undefined): Chat {
       files: session.files.length,
       bytes: session.bytes,
       readMs: performance.now() - t0,
-      note: s.here ? undefined : 'No session was started in this folder, so this is the newest one on this machine.',
+      note: s.current === true
+        ? 'This is the Claude Code session the command was run from.'
+        : s.here
+          ? undefined
+          : s.above !== undefined
+            ? `No session was started in this folder, so this is the newest one from ${s.above}.`
+            : 'No session was started in this folder, so this is the newest one on this machine.',
     };
   }
   if (file === undefined) throw new Stop(HELP, 2);

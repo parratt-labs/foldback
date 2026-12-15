@@ -19,13 +19,19 @@ interface Ran {
   code: number | null;
 }
 
-function run(args: string[], options: { cwd?: string; config?: string; input?: string } = {}): Ran {
+function run(args: string[], options: { cwd?: string; config?: string; input?: string; session?: string } = {}): Ran {
+  // the tests may themselves be run from inside a Claude Code session: its name is not passed on
+  const { CLAUDE_CODE_SESSION_ID: _own, ...env } = process.env;
   const r = spawnSync(process.execPath, [CLI, ...args], {
     encoding: 'utf8',
     cwd: options.cwd,
     input: options.input ?? '',
     maxBuffer: 1 << 28,
-    env: { ...process.env, CLAUDE_CONFIG_DIR: options.config ?? join(scratch(), 'none') },
+    env: {
+      ...env,
+      CLAUDE_CONFIG_DIR: options.config ?? join(scratch(), 'none'),
+      ...(options.session !== undefined ? { CLAUDE_CODE_SESSION_ID: options.session } : {}),
+    },
   });
   return { out: r.stdout, err: r.stderr, code: r.status };
 }
@@ -171,7 +177,7 @@ test('a continued Claude Code session is read whole: the earlier file, no summar
   assert.ok(!l.out.includes('SUMMARY-WRITTEN-BY-THE-MODEL'));
 });
 
-test('--last takes the newest session started in this folder, or failing that the newest on the machine', () => {
+test('--last takes the newest session started in this folder, failing that in a folder above, failing that on the machine', () => {
   const config = scratch();
   const cwd = scratch();
   const here = join(config, 'projects', cwd.replace(/[^A-Za-z0-9]/g, '-'));
@@ -193,10 +199,31 @@ test('--last takes the newest session started in this folder, or failing that th
   assert.ok(r.err.includes(join(here, 'newer.jsonl')));
   assert.ok(!r.err.includes('No session was started in this folder'));
 
+  // run from a folder below the one the session was started in
+  const below = join(cwd, 'packages', 'api');
+  mkdirSync(below, { recursive: true });
+  const deeper = run(['--last'], { config, cwd: below });
+  assert.equal(deeper.code, 0, deeper.err);
+  assert.ok(deeper.out.startsWith('USER: NEWER session here.'));
+  assert.ok(deeper.err.includes(`No session was started in this folder, so this is the newest one from ${cwd}.`));
+
   const away = run(['--last'], { config, cwd: scratch() });
   assert.equal(away.code, 0, away.err);
   assert.ok(away.out.startsWith('USER: NEWEST on the machine.'));
-  assert.ok(away.err.includes('No session was started in this folder'));
+  assert.ok(away.err.includes('so this is the newest one on this machine.'));
+
+  // Run from inside a Claude Code session, the command takes that session, newest or not, from any folder
+  for (const from of [cwd, scratch()]) {
+    const inside = run(['--last'], { config, cwd: from, session: 'older' });
+    assert.equal(inside.code, 0, inside.err);
+    assert.ok(inside.out.startsWith('USER: OLDER session here.'));
+    assert.ok(inside.err.includes('This is the Claude Code session the command was run from.'));
+  }
+  // a session name with no transcript behind it, or one that is not a name at all, changes nothing
+  for (const session of ['no-such-session', '../older']) {
+    const unknown = run(['--last'], { config, cwd, session });
+    assert.ok(unknown.out.startsWith('USER: NEWER session here.'), session);
+  }
 
   const none = run(['--last'], { config: join(scratch(), 'empty'), cwd });
   assert.equal(none.code, 1);
