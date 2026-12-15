@@ -91,6 +91,12 @@ export interface CompactOptions {
   tailBlockChars?: number;
   /** Name of the recall tool the digest tells the model to use. `false` leaves the hint out. Default 'recall'. */
   recallToolName?: string | false;
+  /**
+   * How the digest tells its reader to open a ref when there is no recall tool
+   * to call: a shell command, say. It takes the place of "call the `recall`
+   * tool" in the digest's opening line. Default: the tool named by `recallToolName`.
+   */
+  recallHint?: string;
   /** Overrides for the section shares. */
   weights?: Partial<SectionWeights>;
   /**

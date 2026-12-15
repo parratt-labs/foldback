@@ -511,6 +511,8 @@ export interface DigestInput {
   tail: number;
   /** Name of the recall tool, or false to leave the hint out. */
   recallTool: string | false;
+  /** How to open a ref, in place of "call the `recall` tool". */
+  recallHint?: string;
   /** Text of an older digest that could not be expanded (no archive was passed). */
   carried: string;
   /** Where the latest request stands, the kept messages included. */
@@ -523,8 +525,9 @@ export const MARK = '<foldback v="1"';
 export function renderDigest(d: DigestInput): string {
   // With no recall tool there is nothing to look a ref up with, so the digest carries none and does not explain them.
   const refs = d.recallTool !== false;
+  const way = d.recallHint !== undefined && d.recallHint.length > 0 ? d.recallHint : `call the \`${d.recallTool}\` tool`;
   const how = refs
-    ? ` Refs in brackets point at the originals: [t12] is a whole turn, [m340] a message, [m340.2] one block. To read one in full, or to search everything that was cut, call the \`${d.recallTool}\` tool.`
+    ? ` Refs in brackets point at the originals: [t12] is a whole turn, [m340] a message, [m340.2] one block. To read one in full, or to search everything that was cut, ${way}.`
     : '';
   const header = `${MARK} covered="${d.covered}" tail="${d.tail}">\nDigest of the conversation so far, built by rule from the original messages (no model wrote it).${how}${d.tail > 0 ? ' The most recent messages follow this digest word for word.' : ''}\n\n`;
   const footer = '</foldback>';

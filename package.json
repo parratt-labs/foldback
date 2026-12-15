@@ -1,6 +1,6 @@
 {
   "name": "foldback",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "description": "Instant AI chat compaction that remembers up to 30% more than an AI-written summary. Plain code, no model call. Works with the Vercel AI SDK, LangChain and the OpenAI Agents SDK.",
   "type": "module",
   "main": "./dist/index.js",
@@ -26,6 +26,9 @@
       "types": "./dist/openai-agents.d.ts",
       "default": "./dist/openai-agents.js"
     }
+  },
+  "bin": {
+    "foldback": "dist/cli.js"
   },
   "files": [
     "dist",
