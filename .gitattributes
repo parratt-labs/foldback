@@ -1,0 +1,3 @@
+# Text files are stored and checked out with LF line endings on every system:
+# the example digest in the README is compared with the real one, character for character.
+* text=auto eol=lf

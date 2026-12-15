@@ -17,10 +17,9 @@ jobs:
         os: [ubuntu-latest]
         # 18 runs the core; the framework adapters are tested from Node 20 (LangChain) and 22 (AI SDK, OpenAI Agents SDK)
         node: [18, 20, 22, 24]
-        # the command reads files and paths, so it is also run where those differ
+        # the command reads files and paths, so it is also run where those differ.
+        # macOS is where foldback is written; its hosted runners are too scarce to wait for on every push.
         include:
-          - os: macos-latest
-            node: 22
           - os: windows-latest
             node: 22
     steps:
