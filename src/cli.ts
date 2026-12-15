@@ -33,7 +33,7 @@ Options
   --stats             print the numbers only
   --last              use the newest Claude Code session in place of <file>
   --chars <n>         with recall: the longest reply, in characters (default 6000)
-  -                   read the chat from standard input
+  -                   read the chat from standard input:  cat chat.json | npx foldback -
 
 Everything runs on this machine. Nothing is sent anywhere.
 `;
@@ -211,8 +211,8 @@ function openChat(a: Args, file: string | undefined): Chat {
       note: s.here ? undefined : 'No session was started in this folder, so this is the newest one on this machine.',
     };
   }
-  if (file === undefined || file === '-') {
-    if (file === undefined && process.stdin.isTTY) throw new Stop(HELP, 2);
+  if (file === undefined) throw new Stop(HELP, 2);
+  if (file === '-') {
     const text = readStdin();
     return { history: messagesFrom(text), files: 0, bytes: Buffer.byteLength(text), readMs: performance.now() - t0 };
   }
@@ -312,18 +312,18 @@ function runFold(a: Args): void {
     process.stdout.write(numbers.join('\n') + '\n');
     return;
   }
-  process.stderr.write(numbers.join('\n') + '\n');
   if (a.json) {
     process.stdout.write(JSON.stringify(r.messages) + '\n');
-    return;
-  }
-  if (!r.stats.compacted) {
+  } else if (!r.stats.compacted) {
     process.stdout.write(asText(r.messages, r.archive.format) + '\n');
-    return;
+  } else {
+    const at = r.messages.findIndex((m) => isObj(m) && m.content === r.digest);
+    const recent = asText(r.messages.slice(at + 1), r.archive.format);
+    process.stdout.write(r.digest + (recent.length > 0 ? '\n\n' + recent : '') + '\n');
   }
-  const at = r.messages.findIndex((m) => isObj(m) && m.content === r.digest);
-  const recent = asText(r.messages.slice(at + 1), r.archive.format);
-  process.stdout.write(r.digest + (recent.length > 0 ? '\n\n' + recent : '') + '\n');
+  // The numbers come last, where a terminal still shows them once the chat has scrolled by,
+  // and on the error stream, so that piping the output somewhere carries the chat alone.
+  process.stderr.write((process.stdout.isTTY ? '\n' : '') + numbers.join('\n') + '\n');
 }
 
 function runRecall(a: Args): void {
@@ -378,7 +378,9 @@ function main(argv: readonly string[]): void {
     process.stdout.write(version() + '\n');
     return;
   }
-  if (a.help || (a.words.length === 0 && !a.last && process.stdin.isTTY)) {
+  // Standard input is read only when asked for with "-". The bare command never waits on it:
+  // a shell run by a program (an agent's, say) can hold it open with nothing coming.
+  if (a.help || (a.words.length === 0 && !a.last)) {
     process.stdout.write(HELP);
     return;
   }

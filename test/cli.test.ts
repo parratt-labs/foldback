@@ -114,7 +114,7 @@ test('a chat on standard input is folded with no refs, since there is no file to
   assert.ok(!r.out.includes('Refs in brackets'));
   assert.ok(!/\[m\d+(\.\d+)?\]/.test(r.out), 'no refs to messages');
   const lines = anthropicChat(30).map((m) => JSON.stringify(m)).join('\n');
-  const byLine = run(['--budget', '3000'], { input: lines });
+  const byLine = run(['-', '--budget', '3000'], { input: lines });
   assert.equal(byLine.code, 0, byLine.err);
   assert.equal(byLine.out, r.out, 'one JSON message a line reads the same');
 });
@@ -273,6 +273,14 @@ test('the command says what is wrong in plain words', () => {
   const empty = run(['-'], { input: '' });
   assert.equal(empty.code, 1);
   assert.equal(empty.err, 'No messages found in the input.\n');
+
+  // The bare command says how it is used. It never reads standard input unasked:
+  // a shell run by a program can hold that open with nothing coming, and the command would hang.
+  const bare = run([], { input: JSON.stringify(anthropicChat(30)) });
+  assert.equal(bare.code, 0);
+  assert.ok(bare.out.includes('npx foldback --last') && !bare.out.includes('<foldback'), 'the bare command prints the help');
+  const bareBudget = run(['--budget', '3000'], { input: JSON.stringify(anthropicChat(30)) });
+  assert.ok(bareBudget.out.includes('npx foldback --last') && !bareBudget.out.includes('<foldback'));
 
   const noRef = run(['recall', join(scratch(), 'x.json')]);
   assert.equal(noRef.code, 1, 'the file is checked first');
