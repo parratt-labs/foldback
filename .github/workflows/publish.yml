@@ -1,0 +1,35 @@
+name: publish
+
+# Puts a version on npm when its tag (v1.2.3) is pushed.
+# No npm token is stored anywhere: npm trusts this workflow file in this repository
+# ("trusted publishing"), and each run proves to npm where it is running.
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency: publish
+
+jobs:
+  publish:
+    name: npm publish
+    runs-on: ubuntu-latest
+    steps:
+      # the actions are pinned to exact commits: this job can publish the package
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          # trusted publishing needs npm 11.5.1 or later, which Node 24 ships
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+          cache: npm
+      - name: The tag is the version in package.json
+        if: github.ref_type == 'tag'
+        run: test "v$(node -p "require('./package.json').version")" = "$GITHUB_REF_NAME"
+      - run: npm ci
+      # builds and runs the tests first (prepublishOnly); a version already on npm is refused by npm
+      - run: npm publish
