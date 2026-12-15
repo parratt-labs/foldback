@@ -480,7 +480,8 @@ test('pi: when foldback has nothing to give, pi\'s own compaction runs', () => {
 
 test('pi: the package tells pi where the plug-in is', () => {
   const pkg = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')) as Obj;
-  assert.deepEqual(pkg.pi, { extensions: ['./dist/pi.js'] });
+  assert.deepEqual((pkg.pi as Obj).extensions, ['./dist/pi.js']);
+  assert.match(String((pkg.pi as Obj).image), /^https:\/\/raw\.githubusercontent\.com\/parratt-labs\/foldback\/main\/docs\/.+\.png$/);
   assert.ok((pkg.keywords as string[]).includes('pi-package'), 'pi lists packages by this keyword');
   assert.deepEqual((pkg.exports as Obj)['./pi'], { types: './dist/pi.d.ts', default: './dist/pi.js' });
   assert.ok((pkg.files as string[]).includes('dist'));
