@@ -41,28 +41,6 @@ That's 30% more right answers with DeepSeek and 25% more with Grok. foldback's v
 
 ## Use it
 
-### Try it on a chat you already have
-
-No install and no code. If you use Claude Code, this folds your newest session in the folder you are in (or, run from inside a session, that session), prints what the model would be sent, and tells you how long it took:
-
-```bash
-npx foldback --last
-```
-
-This one adds up how long Claude Code's own compactions have made you wait so far:
-
-```bash
-npx foldback waits
-```
-
-Any chat file works: a Claude Code transcript, or a JSON list of messages. `--json` prints the folded messages ready to send, so a script in any language can use foldback. Everything runs on your machine and nothing is sent anywhere.
-
-```bash
-npx foldback chat.json --budget 20000 --json > folded.json
-```
-
-### In your code
-
 ```bash
 npm install foldback
 ```
@@ -161,8 +139,6 @@ const history = parseClaudeCode(readFileSync(transcriptPath, 'utf8'));
 ```
 
 Each request keeps its own words, with the tool calls and replies that mattered underneath. A tag like `[m69.0]` points at the original message, which `recall` can open.
-
-`parseClaudeCode` reads the one file you give it. When Claude Code has carried a session over into a new file, `npx foldback` follows it back through the earlier files and folds the whole chat.
 
 ## How it works
 
@@ -293,7 +269,6 @@ compact(history, {
   humanText: (text) => text, // the part of a user message a person typed
   tailBlockChars: 2000,      // longest tool input or result kept whole
   recallToolName: 'recall',  // or false: no recall hint and no [m69.0] tags
-  recallHint: 'run ...',     // how to open a tag where there is no recall tool, in place of "call the `recall` tool"
   weights: { files: 0.3 },   // room per section: timeline, files, commands, web, errors, state, names, work
   force: false,              // compact even if the chat already fits
 });
