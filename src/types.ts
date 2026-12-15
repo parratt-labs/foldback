@@ -106,6 +106,14 @@ export interface CompactOptions {
   lineWeights?: Record<'ask' | 'reply' | 'note' | 'call', readonly number[]>;
   /** Compact even when the conversation already fits the budget. Default false. */
   force?: boolean;
+  /**
+   * Index of the first message the caller keeps itself. Set it when something
+   * else decides where the cut falls: a coding agent's own compaction, say,
+   * which hands over a summary and keeps its recent messages. The digest then
+   * covers exactly the messages before this one, `budget` is the size of the
+   * digest alone, and the messages from here on are returned as they are.
+   */
+  keepFrom?: number;
 }
 
 export interface CompactStats {

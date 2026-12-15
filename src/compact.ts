@@ -291,8 +291,10 @@ export function compact(messages: readonly unknown[], options: CompactOptions = 
   }
   const cpt = options.countTokens !== undefined ? calibrate(msgs, head, count) : 4;
   const inputTokens = Math.ceil(inputChars / 4) + media * MEDIA_TOKENS;
-  const fits = Math.ceil(inputChars / cpt) + media * MEDIA_TOKENS <= budget;
-  if (fits && options.force !== true) {
+  // The caller's own cut, when it has one. Nothing before it means nothing to fold.
+  const hostCut = options.keepFrom === undefined ? undefined : Math.min(n, Math.max(head, Math.floor(options.keepFrom)));
+  const fits = hostCut !== undefined ? hostCut === head : Math.ceil(inputChars / cpt) + media * MEDIA_TOKENS <= budget;
+  if (fits && (options.force !== true || hostCut !== undefined)) {
     return {
       messages: history.slice(),
       digest: '',
@@ -349,14 +351,14 @@ export function compact(messages: readonly unknown[], options: CompactOptions = 
     for (const b of m.blocks) if (b.kind === 'result') return false;
     return true;
   };
-  let cut = n;
+  let cut = hostCut ?? n;
   let acc = 0;
-  for (let i = n - 1; i >= head; i--) {
+  for (let i = n - 1; i >= head && hostCut === undefined; i--) {
     acc += tailCost(msgs[i]!, blockCap, textCap);
     if (acc > tailRoom) break;
     if (validStart(i)) cut = i;
   }
-  if (n > head) {
+  if (n > head && hostCut === undefined) {
     // A request still waiting for its reply, a tool result still waiting to be
     // read, and a tool call still waiting for its result are always kept.
     const last = msgs[n - 1]!;
@@ -372,7 +374,10 @@ export function compact(messages: readonly unknown[], options: CompactOptions = 
   const turns = buildTurns(msgs, head, cut, human);
   const ledger = buildLedger(turns, stateTools);
   const tailRaw: unknown[] = [];
-  for (let i = cut; i < n; i++) tailRaw.push(shrinkMessage(history[i], msgs[i]!, blockCap, textCap, format, recallTool !== false));
+  // the caller's own kept messages are its to keep: they come back untouched
+  for (let i = cut; i < n; i++) {
+    tailRaw.push(hostCut !== undefined ? history[i] : shrinkMessage(history[i], msgs[i]!, blockCap, textCap, format, recallTool !== false));
+  }
   const tailParts: string[] = [];
   let tailMedia = 0;
   for (const m of normalize(tailRaw, format)) {
@@ -388,13 +393,14 @@ export function compact(messages: readonly unknown[], options: CompactOptions = 
   // whose long tool calls and results are clipped.
   const work = weights.work > 0 ? buildWork(cut < n ? buildTurns(msgs, head, n, human) : turns) : undefined;
   const floorChars = Math.floor(budgetChars * 0.25);
-  let chars = Math.max(floorChars, budgetChars - Math.ceil(tailTokens * cpt));
+  // with the caller's own cut the whole budget is the digest's
+  let chars = hostCut !== undefined ? budgetChars : Math.max(floorChars, budgetChars - Math.ceil(tailTokens * cpt));
   let digest = '';
   let digestTokens = 0;
   for (let round = 0; round < 4; round++) {
     digest = renderDigest({ turns, ledger, prepared, chars, weights, covered: n, tail: n - cut, recallTool, recallHint: options.recallHint, carried, work });
     digestTokens = count(digest);
-    const target = Math.max(budget - tailTokens, Math.floor(budget * 0.25));
+    const target = hostCut !== undefined ? budget : Math.max(budget - tailTokens, Math.floor(budget * 0.25));
     if (digestTokens <= target) break;
     chars = Math.floor(chars * (target / digestTokens) * 0.97);
   }

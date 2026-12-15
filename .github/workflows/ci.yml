@@ -3,6 +3,10 @@ name: tests
 on:
   push:
   pull_request:
+  # once a week too: pi is installed at its newest version below, so a change there that
+  # breaks the plug-in shows up here and not on somebody's machine
+  schedule:
+    - cron: '17 6 * * 1'
 
 permissions:
   contents: read
@@ -30,3 +34,27 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm test
+
+  pi:
+    name: Inside pi
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      # pi is not a dependency of foldback: it is put beside it for this job only
+      - run: npm install --no-save --ignore-scripts @earendil-works/pi-coding-agent
+      - run: npm run build:dev
+      - name: pi loads the package npm would publish, and compacts with it
+        env:
+          REQUIRE_PI: 1
+        run: |
+          npm run build
+          npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP"
+          mkdir "$RUNNER_TEMP/unpacked"
+          tar -xzf "$RUNNER_TEMP"/foldback-*.tgz -C "$RUNNER_TEMP/unpacked"
+          node -p "'pi ' + JSON.parse(require('fs').readFileSync('node_modules/@earendil-works/pi-coding-agent/package.json', 'utf8')).version"
+          FOLDBACK_PACKAGE_DIR="$RUNNER_TEMP/unpacked/package" node --test .build/test/pi-real.test.js

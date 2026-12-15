@@ -27,6 +27,11 @@ export interface BriefOptions {
   visible?: string | readonly unknown[];
   /** Name of the recall tool to mention, or false to leave the hint out. Default 'recall'. */
   recallToolName?: string | false;
+  /**
+   * What the lines were matched against, as the opening line names it.
+   * Default 'the message below': the brief normally goes in front of a message.
+   */
+  against?: string;
 }
 
 interface Line {
@@ -197,7 +202,7 @@ export function rebrief(archive: Archive, message: string, options: BriefOptions
 
   const tool = options.recallToolName === undefined ? 'recall' : options.recallToolName;
   const header =
-    '<foldback-brief>\nLines from earlier in this conversation that match the message below, found by rule and quoted word for word' +
+    `<foldback-brief>\nLines from earlier in this conversation that match ${options.against ?? 'the message below'}, found by rule and quoted word for word` +
     (tool === false ? '.' : ` ([m12.3] is the original; \`${tool}\` reads it in full).`) +
     '\n';
   const footer = '</foldback-brief>';

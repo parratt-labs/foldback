@@ -334,3 +334,70 @@ test('a brief placed in front of an earlier message is not read as the person\'s
   const again = rebrief(r.archive, 'handler_3 and mod_3.ts again please');
   assert.ok(!again.slice('<foldback-brief>'.length).includes('<foldback-brief>'));
 });
+
+test('keepFrom: the caller decides the cut, and what it keeps comes back as it was', () => {
+  const chat = anthropicChat(40);
+  const keepFrom = chat.findIndex((m) => typeof m.content === 'string' && m.content.startsWith('Request 36:'));
+  const r = compact(chat, { budget: 3000, keepFrom });
+  assert.equal(r.stats.compacted, true);
+  // the system message, the digest, then the caller's own messages: the very same objects, nothing shortened
+  assert.equal(r.messages[0], chat[0]);
+  assert.equal(digestIndex(r.messages), 1);
+  assert.equal(r.messages.length, 2 + chat.length - keepFrom);
+  for (let i = keepFrom; i < chat.length; i++) assert.equal(r.messages[2 + i - keepFrom], chat[i]);
+  // the timeline stops where the caller's part starts
+  const timeline = r.digest.slice(0, r.digest.indexOf('\n## Files'));
+  assert.match(timeline, /USER: Request 1:/);
+  assert.match(timeline, /USER: Request 35:/);
+  assert.doesNotMatch(timeline, /USER: Request 36:/);
+  // the same again gives the same digest
+  assert.equal(compact(chat, { budget: 3000, keepFrom }).digest, r.digest);
+});
+
+test('keepFrom: the budget is the size of the digest alone', () => {
+  const chat = anthropicChat(60, false);
+  const big = 'x'.repeat(400_000);
+  const withBigTail = [...chat, { role: 'user', content: `Request 61: look at this log.\n${big}` }, { role: 'assistant', content: [{ type: 'text', text: 'Read it.' }] }];
+  const r = compact(withBigTail, { budget: 4000, keepFrom: chat.length });
+  // a kept part far bigger than the budget takes nothing from the digest
+  assert.ok(estimateTokens(r.digest) <= 4000, `${estimateTokens(r.digest)} tokens`);
+  assert.ok(estimateTokens(r.digest) > 2400, `${estimateTokens(r.digest)} tokens`);
+  assert.equal(r.messages[r.messages.length - 2], withBigTail[withBigTail.length - 2]);
+  // a small conversation is folded too: the caller asked for it
+  const small = anthropicChat(3, false);
+  const s = compact(small, { budget: 100_000, keepFrom: small.length - 2 });
+  assert.equal(s.stats.compacted, true);
+  assert.equal(s.messages.length, 3);
+});
+
+test('keepFrom: nothing before the cut means nothing to fold, and a cut past the end folds it all', () => {
+  const chat = anthropicChat(12);
+  for (const keepFrom of [0, 1, -5]) {
+    const none = compact(chat, { budget: 2000, keepFrom });
+    assert.equal(none.stats.compacted, false, `keepFrom ${keepFrom}`);
+    assert.deepEqual(none.messages, chat);
+    assert.equal(none.digest, '');
+  }
+  for (const keepFrom of [chat.length, chat.length + 50]) {
+    const all = compact(chat, { budget: 2000, keepFrom });
+    assert.equal(all.stats.compacted, true);
+    assert.equal(all.messages.length, 2);
+    assert.equal(digestIndex(all.messages), 1);
+    assert.match(all.digest, /USER: Request 12:/);
+  }
+  // every ref of a digest made this way reads back
+  const r = compact(chat, { budget: 2000, keepFrom: 40 });
+  const refs = [...r.digest.slice(r.digest.indexOf('## Timeline')).matchAll(/\[(m\d+\.\d+|t\d+)\]/g)].map((m) => m[1]!);
+  assert.ok(refs.length > 5);
+  for (const ref of refs) assert.ok(!recall(r.archive, { ref }).startsWith('There is no'), ref);
+});
+
+test('rebrief can say what its lines were matched against', () => {
+  const chat = anthropicChat(40);
+  const r = compact(chat, { budget: 3000 });
+  const q = 'what happened with handler_7 and ValidationError_7 in mod_7.ts?';
+  assert.match(rebrief(r.archive, q), /that match the message below, found by rule/);
+  const b = rebrief(r.archive, q, { against: 'the instructions given with /compact ("handler_7")' });
+  assert.match(b, /that match the instructions given with \/compact \("handler_7"\), found by rule/);
+  assert.doesNotMatch(b, /the message below/);
+});

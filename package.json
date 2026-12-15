@@ -25,7 +25,16 @@
     "./openai-agents": {
       "types": "./dist/openai-agents.d.ts",
       "default": "./dist/openai-agents.js"
+    },
+    "./pi": {
+      "types": "./dist/pi.d.ts",
+      "default": "./dist/pi.js"
     }
+  },
+  "pi": {
+    "extensions": [
+      "./dist/pi.js"
+    ]
   },
   "bin": {
     "foldback": "dist/cli.js"
@@ -33,6 +42,7 @@
   "files": [
     "dist",
     "README.md",
+    "CHANGELOG.md",
     "LICENSE"
   ],
   "sideEffects": false,
@@ -70,6 +80,8 @@
     "ai-agents",
     "chat-compaction",
     "claude-code",
+    "pi-package",
+    "pi-coding-agent",
     "typescript",
     "vercel-ai-sdk"
   ],

@@ -5,6 +5,7 @@
 <p align="center">
   <a href="#use-it"><b>Quickstart</b></a> ·
   <a href="#results"><b>Results</b></a> ·
+  <a href="#in-pi"><b>pi</b></a> ·
   <a href="#in-an-agent-framework"><b>Adapters</b></a> ·
   <a href="#how-it-works"><b>How it works</b></a>
 </p>
@@ -40,6 +41,44 @@ Speed only matters if the important stuff survives, so we tested that too. We to
 That's 30% more right answers with DeepSeek and 25% more with Grok. foldback's version was never bigger than the summary it was up against.
 
 ## Use it
+
+### Try it on a chat you already have
+
+No install and no code. If you use Claude Code, this folds your newest session in the folder you are in (or, run from inside a session, that session), prints what the model would be sent, and tells you how long it took:
+
+```bash
+npx foldback --last
+```
+
+This one adds up how long Claude Code's own compactions have made you wait so far:
+
+```bash
+npx foldback waits
+```
+
+Any chat file works: a Claude Code transcript, or a JSON list of messages. `--json` prints the folded messages ready to send, so a script in any language can use foldback. Everything runs on your machine and nothing is sent anywhere.
+
+```bash
+npx foldback chat.json --budget 20000 --json > folded.json
+```
+
+### In pi
+
+[pi](https://pi.dev) is a coding agent that lets a package write its compactions. One command, no code:
+
+```bash
+pi install npm:foldback
+```
+
+From then on, whenever pi compacts a session, on its own or with `/compact`, foldback writes the summary. It is built from the session's original messages in a fraction of a second, with no model call. pi still decides when to compact and which recent messages it keeps word for word.
+
+The model gets a `foldback_recall` tool that reads back anything that was folded. A later compaction is built from the original messages again, never from the summary before it. Words typed after `/compact` bring in the old lines that match them.
+
+`/foldback off` hands compaction back to pi's model for the session, `/foldback on` takes it again, and `/foldback` says what the last one did. If foldback can't make a digest, pi's own compaction runs as before. The digest gets 8% of the model's window, between 3,000 and 16,000 tokens; set `FOLDBACK_BUDGET` to choose the size yourself.
+
+To try it for one run without installing: `pi -e npm:foldback`. Tested inside pi 1.10.
+
+### In your code
 
 ```bash
 npm install foldback
@@ -139,6 +178,8 @@ const history = parseClaudeCode(readFileSync(transcriptPath, 'utf8'));
 ```
 
 Each request keeps its own words, with the tool calls and replies that mattered underneath. A tag like `[m69.0]` points at the original message, which `recall` can open.
+
+`parseClaudeCode` reads the one file you give it. When Claude Code has carried a session over into a new file, `npx foldback` follows it back through the earlier files and folds the whole chat.
 
 ## How it works
 
@@ -269,8 +310,10 @@ compact(history, {
   humanText: (text) => text, // the part of a user message a person typed
   tailBlockChars: 2000,      // longest tool input or result kept whole
   recallToolName: 'recall',  // or false: no recall hint and no [m69.0] tags
+  recallHint: 'run ...',     // how to open a tag where there is no recall tool, in place of "call the `recall` tool"
   weights: { files: 0.3 },   // room per section: timeline, files, commands, web, errors, state, names, work
   force: false,              // compact even if the chat already fits
+  keepFrom: 120,             // you decide the cut: fold what is before this message, give the rest back untouched; budget is then the digest's size
 });
 ```
 
