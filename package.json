@@ -61,7 +61,8 @@
     "bench:presence": "npm run build:dev && node --max-old-space-size=6144 .build/bench/presence.js --brief 0.4",
     "bench:fresh": "npm run build:dev && node .build/bench/fetch-public.js --set fresh && node .build/bench/head-to-head.js --root bench/data/fresh --quiet --cases bench/data/fresh-cases && node .build/bench/live.js --root bench/data/fresh --recorded bench/data/fresh-cases --out bench/results/live-fresh.json --arms llm,llm1,foldback,brief",
     "fit": "npm run build:dev && node --max-old-space-size=8192 .build/bench/fit.js",
-    "bench:adapters": "npm run build:dev && node --max-old-space-size=8192 .build/bench/live-adapters.js"
+    "bench:adapters": "npm run build:dev && node --max-old-space-size=8192 .build/bench/live-adapters.js",
+    "bench:longmemeval": "npm run build:dev && node --max-old-space-size=8192 .build/bench/longmemeval.js"
   },
   "keywords": [
     "llm",
